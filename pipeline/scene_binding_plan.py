@@ -9,7 +9,10 @@ from pathlib import Path
 from typing import Any
 
 
-def _link_entries(manifest: dict[str, Any]) -> list[dict[str, Any]]:
+def _link_entries(
+    manifest: dict[str, Any],
+    actor_names: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
     """Describe every URDF link so a runtime binder can pose each one.
 
     A URDF importer that places one visual actor per link needs the joint that
@@ -17,15 +20,22 @@ def _link_entries(manifest: dict[str, Any]) -> list[dict[str, Any]]:
     manifest order (the manifest already lists the root first), and the origin
     uses the same left-handed centimeter convention as the pose bridge:
     ``(100x, -100y, 100z)`` in UE, with the URDF rpy retained in radians.
+
+    ``actor_names`` is the importer's link -> actor map (see
+    :mod:`pipeline.anchor_names`).  It is only emitted for links whose actor was
+    *renamed*, which happens when another robot in the same level already owns
+    the link name; the binder falls back to the link name when the field is
+    absent, so plans for a level with one robot stay unchanged.
     """
     joints_by_child = {joint["child"]: joint for joint in manifest.get("joints", [])}
+    renamed = actor_names or {}
     entries = []
     for link in manifest["links"]:
         joint = joints_by_child.get(link["name"])
         origin = joint.get("origin") if joint else None
         xyz = list((origin or {}).get("xyz") or (0.0, 0.0, 0.0))
         rpy = list((origin or {}).get("rpy") or (0.0, 0.0, 0.0))
-        entries.append({
+        entry = {
             "name": link["name"],
             # A link with no incoming joint is a root (or a disconnected link);
             # it sits at the world origin because nothing positions it.
@@ -38,11 +48,28 @@ def _link_entries(manifest: dict[str, Any]) -> list[dict[str, Any]]:
                 for value in (100.0 * xyz[0], -100.0 * xyz[1], 100.0 * xyz[2])
             ],
             "origin_rpy_rad": [float(value) for value in rpy],
-        })
+        }
+        actor_name = renamed.get(link["name"])
+        if actor_name and actor_name != link["name"]:
+            entry["actor_name"] = actor_name
+        entries.append(entry)
     return entries
 
 
-def expand_plan(manifest: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
+def load_imported_anchors(path: str | Path) -> dict[str, str]:
+    """Read an importer's ``imported_anchors.json``; empty when absent."""
+    anchors_path = Path(path)
+    if not anchors_path.is_file():
+        return {}
+    payload = json.loads(anchors_path.read_text(encoding="utf-8"))
+    return {str(link): str(name) for link, name in (payload.get("anchors") or {}).items()}
+
+
+def expand_plan(
+    manifest: dict[str, Any],
+    config: dict[str, Any],
+    actor_names: dict[str, str] | None = None,
+) -> dict[str, Any]:
     link_names = [link["name"] for link in manifest["links"]]
     bindings = config.get("scene_bindings", {})
     # Older override files predate the explicit robot binding.  Keep those
@@ -113,7 +140,14 @@ def expand_plan(manifest: dict[str, Any], config: dict[str, Any]) -> dict[str, A
                 entry["hide_template"] = bool(armor.get("hide_template", True))
             armor_entries.append(entry)
 
-    camera = bindings.get("camera", {})
+    # ``"camera": null`` switches the section off, exactly like armor: a robot
+    # whose URDF has no camera link (the 新烧饼 chassis has only wheels and armor
+    # plates) must not produce a warning, because the binder treats any warning
+    # as fatal.  Nothing is invented for it -- the plan simply carries no camera,
+    # and a tool that needs one says so instead of binding a mount at the origin.
+    camera_config = bindings.get("camera", {})
+    camera_enabled = camera_config is not None and camera_config.get("enabled", True) is not False
+    camera = camera_config if camera_enabled else {}
     camera_pattern = re.compile(camera.get("link_regex", r"^cam.*$"))
     camera_links = [name for name in link_names if camera_pattern.fullmatch(name)]
     camera_entry = None
@@ -137,16 +171,16 @@ def expand_plan(manifest: dict[str, Any], config: dict[str, Any]) -> dict[str, A
     warnings = []
     if armor_enabled and not armor_entries:
         warnings.append("no links matched armor.link_regex")
-    if camera_entry is None:
+    if camera_enabled and camera_entry is None:
         warnings.append("no links matched camera.link_regex; camera and IMU cannot be attached")
-    if camera_entry is not None and imu_entry["parent"] is None:
+    if camera_enabled and camera_entry is not None and imu_entry["parent"] is None:
         warnings.append("IMU has no camera parent")
     return {
         "schema_version": 1,
         "robot": manifest["robot"],
         "manifest": manifest.get("source_urdf"),
         "robot_visual": robot_entry,
-        "links": _link_entries(manifest),
+        "links": _link_entries(manifest, actor_names),
         "armor": armor_entries,
         "camera": camera_entry,
         "imu": imu_entry,
@@ -154,10 +188,24 @@ def expand_plan(manifest: dict[str, Any], config: dict[str, Any]) -> dict[str, A
     }
 
 
-def write_plan(manifest_path: str | Path, config_path: str | Path, output_path: str | Path) -> dict[str, Any]:
+def write_plan(
+    manifest_path: str | Path,
+    config_path: str | Path,
+    output_path: str | Path,
+    anchors_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Expand a robot's plan, reading the importer's anchor names when present.
+
+    ``anchors_path`` defaults to ``imported_anchors.json`` next to the manifest,
+    which is where ``tools/import_urdf_visuals.py`` writes it.  A robot imported
+    alone has no renamed links, so its plan is byte-identical to before.
+    """
     manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
     config = json.loads(Path(config_path).read_text(encoding="utf-8"))
-    plan = expand_plan(manifest, config)
+    if anchors_path is None:
+        anchors_path = Path(manifest_path).parent / "imported_anchors.json"
+    actor_names = load_imported_anchors(anchors_path)
+    plan = expand_plan(manifest, config, actor_names)
     Path(output_path).write_text(json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return plan
 
@@ -167,9 +215,18 @@ def main() -> None:
     parser.add_argument("manifest", type=Path)
     parser.add_argument("config", type=Path)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--anchors", type=Path, default=None,
+        help="importer's link -> actor name map (default: imported_anchors.json "
+             "next to the manifest, when it exists).  Needed once another robot "
+             "shares the level and this robot's link names had to be suffixed",
+    )
     args = parser.parse_args()
-    plan = write_plan(args.manifest, args.config, args.output)
-    print(f"{plan['robot']}: armor={len(plan['armor'])}, camera={plan['camera'] is not None}")
+    plan = write_plan(args.manifest, args.config, args.output, args.anchors)
+    renamed = {entry["name"]: entry["actor_name"]
+               for entry in plan["links"] if entry.get("actor_name")}
+    print(f"{plan['robot']}: armor={len(plan['armor'])}, camera={plan['camera'] is not None}, "
+          f"renamed_anchors={len(renamed)}")
     for warning in plan["warnings"]:
         print(f"warning: {warning}")
 

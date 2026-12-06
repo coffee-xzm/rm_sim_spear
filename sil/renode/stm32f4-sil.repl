@@ -1,0 +1,40 @@
+/*
+ * Minimal STM32F4 platform for the SIL demo.
+ *
+ * This is a subset of Renode's platforms/cpus/stm32f4.repl, vendored so the
+ * version is pinned and so the platform does not try to download an SVD file
+ * at startup.  Add peripherals here as the real firmware needs them: copy the
+ * block from the upstream file and keep this comment in sync.
+ */
+
+sram: Memory.MappedMemory @ sysbus 0x20000000
+    size: 0x00020000
+
+flash: Memory.MappedMemory @ sysbus 0x08000000
+    size: 0x00100000
+
+can1: CAN.STMCAN @ sysbus <0x40006400, +0x400>
+    [0-3] -> nvic@[19-22]
+
+usart2: UART.STM32_UART @ sysbus <0x40004400, +0x100>
+    -> nvic@38
+
+nvic: IRQControllers.NVIC @ sysbus 0xE000E000
+    priorityMask: 0xF0
+    systickFrequency: 16000000
+    IRQ -> cpu@0
+
+cpu: CPU.CortexM @ sysbus
+    cpuType: "cortex-m4"
+    nvic: nvic
+
+rtc: Timers.STM32F4_RTC @ sysbus 0x40002800
+
+rcc: Miscellaneous.STM32F4_RCC @ sysbus 0x40023800
+    rtcPeripheral: rtc
+
+gpioPortA: GPIOPort.STM32_GPIOPort @ sysbus <0x40020000, +0x400>
+    numberOfAFs: 16
+
+gpioPortD: GPIOPort.STM32_GPIOPort @ sysbus <0x40020C00, +0x400>
+    numberOfAFs: 16

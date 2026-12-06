@@ -56,6 +56,18 @@ for entry in plan.get("armor", []):
     else:
         append_unique(required_names, entry["actor_name"])
 
+# The link anchors are what the pose loop drives.  ``link_hierarchy`` names each
+# one in the plan, and a missing anchor is not loud at runtime: the binder spawns
+# an empty actor at the origin instead, so the robot renders unposed rather than
+# failing.  Checking them here also catches the other failure mode -- a link name
+# two robots both own, which shows up as a *duplicate*.
+#
+# This is the check that would have caught a renamed anchor whose new name never
+# reached the plan, and a plan that still addresses the old, shared name.
+if (plan.get("robot_visual") or {}).get("mode") == "link_hierarchy":
+    for entry in plan.get("links", []):
+        append_unique(required_names, entry.get("actor_name") or entry["name"])
+
 # A SPEAR-created camera sensor is intentionally absent from the map.  A
 # CineCameraActor, in contrast, must be present because it has no spawn fallback.
 camera_mode = camera.get("mode", "spear_sensor") if camera else None

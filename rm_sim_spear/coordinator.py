@@ -55,8 +55,24 @@ class Coordinator:
         if prime is not None:
             prime()
 
-    def step(self, control: Sequence[float] = ()) -> FrameResult:
+    def advance(self, control: Sequence[float] = ()) -> None:
+        """Run one physics batch (``steps_per_frame`` MuJoCo substeps).
+
+        Separate from :meth:`publish` because a real-time loop advances by an
+        amount the wall clock decides, not by one commit per batch: it takes N
+        batches and then publishes **one** snapshot of the state they produced.
+        Committing every intermediate batch would be unobservable -- nothing
+        consumes them -- and would pay ``read_poses()`` N times for one picture.
+        """
         self.physics.step(control)
+
+    def publish(self) -> Snapshot:
+        """Freeze the current physics state as the next commit.
+
+        The commit is the *only* thing that leaves this class, so its identity
+        (``sim_tick``/``sim_time_ns``/``physics_step``) has to be taken here,
+        while the state is frozen, and never read back later.
+        """
         self._sim_tick += 1
         commit = FrameCommit(
             run_id=self._run_id,
@@ -66,12 +82,20 @@ class Coordinator:
             physics_step=self.physics.physics_step,
             state_revision=self._sim_tick,
         )
-        snapshot = Snapshot(commit, self.physics.read_poses(), self.physics.read_sensors())
-        self._pending[commit.commit_id] = snapshot
-        self._awaiting[commit.commit_id] = set(self.capture_streams)
+        return Snapshot(commit, self.physics.read_poses(), self.physics.read_sensors())
+
+    def render(self, snapshot: Snapshot) -> tuple[Observation, ...]:
+        """Push one already-frozen snapshot through the renderer and pair it."""
+        self._pending[snapshot.commit.commit_id] = snapshot
+        self._awaiting[snapshot.commit.commit_id] = set(self.capture_streams)
         captures = self.renderer.submit(snapshot)
-        observations = tuple(self._pair(capture) for capture in captures)
-        return FrameResult(snapshot, observations)
+        return tuple(self._pair(capture) for capture in captures)
+
+    def step(self, control: Sequence[float] = ()) -> FrameResult:
+        """One batch, one commit, one render -- the lockstep loop's unit."""
+        self.advance(control)
+        snapshot = self.publish()
+        return FrameResult(snapshot, self.render(snapshot))
 
     def _pair(self, capture: Capture) -> Observation:
         if capture.run_id != self._run_id:

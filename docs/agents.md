@@ -46,6 +46,7 @@
 - 单位：MuJoCo 用米，UE 用厘米，只允许在边界上 `×100` / `×0.01`。
 - 坐标：`p_ue_cm = 100 · diag(1,−1,1) · p_mj_m`，`R_ue = D · R · D`；MuJoCo 自己的地面是**模型原点处一块不可见的平面**，而关卡地面实测在 z ≈ −137.9…−140.5 cm（俯视网格，见 [`rendering.md`](rendering.md) 第 10 节），所以 `world_offset_cm` **默认 `0 0 -140`**——它等价于"关卡地面在哪"。填 −160 机器人埋进地面约 20 cm；而且关卡地面本身不是平面（实测 −124…−140.5），单一 offset 只能是折中。
 - 刚体推进参数：`drive_gain ≤ 5`、`joint_armature ≥ 0.05`；再陡就会出现 `WARNING: Nan, Inf or huge value in QACC`，trace 里表现为 `z` 在 −9059 cm 与地面高度之间跳变。任何 drive 参数改动后先跑离线单调性检查（`tests/test_mujoco_physics_options.py` 的模式）。
+- **`joint_damping` 只能写在 3 分量阻尼的第一个分量上**（`[d, 0, 0]`）。MuJoCo 的关节阻尼是给球铰准备的三分量，铰链按 **1 / 3 / 9** 加权：写 `[d, d, d]` 实际是 **13·d**（3.14.0 实测：`damping="2 2 2"` 在铰链上等于 26 N·m·s）。2026-10-21 修掉了这个 bug（`mujoco_driver.py`）；在此之前所有用轮速/阻尼解释的现象都偏了一个数量级，见 [`teleop.md`](teleop.md) §6.2。
 - 落地判据是"轮子接触地面后的 z"，不是"看起来像站着"：本项目实测静止时 base_link 在平面之上 ≈7.3 cm（`z ≈ −132.7 cm`，地面 −140，轮半径 6.01）。`simple_collision` 的轮子圆柱必须按**滚动面**取半径，不能拿 `geom_aabb` 并集（那是每个 geom 各自的坐标系，会退化成"最大的单个零件"，本项目是 55.5 mm 侧板而不是 60.1 mm 滚子）——见 `mujoco_driver.wheel_cylinder`。
 
 ## 6. 验证与交付

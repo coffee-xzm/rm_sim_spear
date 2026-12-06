@@ -526,6 +526,55 @@ class LinkHierarchyBindingTests(unittest.TestCase):
         self.assertIs(link_actors["link_7"], spawned)
         self.assertEqual(service.stable_names, [(spawned, "link_7")])
 
+    def test_a_renamed_anchor_is_addressed_by_actor_name(self):
+        """A second robot in the level: the plan names the actor that exists.
+
+        The importer suffixes a link name another robot already owns
+        (``base_link`` -> ``base_link_5f3a1``) and the actor carries that name as
+        both its label and its ``MuJoCoBody=`` tag.  Looking up the bare link
+        name would find the *other* robot's anchor -- or, with two matches, an
+        arbitrary one -- so the plan has to be followed literally.  The returned
+        map stays keyed by the URDF link name, because that is what the pose loop
+        feeds it.
+        """
+        renamed = _FakeBindingActor(
+            1, "StaticMeshActor_1000", uclass="StaticMeshActor", mesh_components=1)
+        link_1 = _FakeBindingActor(
+            2, "StaticMeshActor_1001", uclass="StaticMeshActor", mesh_components=1)
+        service = _FakeBindingService(
+            [renamed, link_1],
+            tags={"MuJoCoBody=base_link_5f3a1": [renamed],
+                  "MuJoCoBody=link_1": [link_1]})
+        game = _FakeBindingGame(service)
+        plan = _link_hierarchy_plan(armor=False)
+        plan["links"][0]["actor_name"] = "base_link_5f3a1"
+
+        link_actors = apply_scene_binding_plan(game, plan)
+
+        self.assertEqual(set(link_actors), {"base_link", "link_1"})
+        self.assertIs(link_actors["base_link"], renamed)
+        self.assertIs(link_actors["link_1"], link_1)
+        self.assertEqual(service.tag_lookups,
+                         ["MuJoCoBody=base_link_5f3a1", "MuJoCoBody=link_1"])
+        self.assertNotIn("MuJoCoBody=base_link", service.tag_lookups)
+
+    def test_the_name_lookup_also_uses_the_actor_name(self):
+        # Editor/PIE path: stable names are labels there, so the name lookup
+        # succeeds and the tag is never consulted.  It must not ask for the bare
+        # link name, which belongs to the other robot.
+        renamed = _FakeBindingActor(
+            1, "base_link_5f3a1", uclass="StaticMeshActor", mesh_components=1)
+        service = _FakeBindingService([renamed])
+        game = _FakeBindingGame(service)
+        plan = _link_hierarchy_plan(links=("base_link",), armor=False)
+        plan["links"][0]["actor_name"] = "base_link_5f3a1"
+
+        link_actors = apply_scene_binding_plan(game, plan)
+
+        self.assertIs(link_actors["base_link"], renamed)
+        self.assertIn("base_link_5f3a1", service.name_lookups)
+        self.assertNotIn("base_link", service.name_lookups)
+
     def test_missing_visuals_are_named_in_the_error(self):
         game, service, _, _ = _link_hierarchy_game(link_meshes=0, with_armor=False)
 

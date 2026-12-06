@@ -1,5 +1,6 @@
 from collections import deque
 from collections.abc import Mapping
+import time
 from typing import Any, Callable, Protocol
 
 from .model import Capture, ReadbackMetadata, Snapshot
@@ -102,6 +103,7 @@ class SpearRenderPort:
         on_reset: Callable[[], None] | None = None,
         sensor_id: str = "default",
         modality: str = "rgb",
+        capture_enabled: bool = True,
     ):
         if buffering_mode not in {"SingleBuffered", "DoubleBuffered", "TripleBuffered"}:
             raise ValueError("unsupported SPEAR buffering mode")
@@ -122,6 +124,18 @@ class SpearRenderPort:
         self.sensor_id = sensor_id
         self.modality = modality
         self.buffering_mode = buffering_mode
+        # ``capture_enabled=False`` is the ``--no-capture`` measurement path: the
+        # transaction still runs, so the engine's own per-frame cost is
+        # separable from the scene capture.  Nothing is requested, nothing is
+        # read back, and no snapshot is parked for pairing.
+        self.capture_enabled = capture_enabled
+        #: Per-phase wall time of the most recent ``submit``, in milliseconds.
+        #: ``begin_ms`` is the whole ``begin_frame`` block (the engine frame under
+        #: ``SingleBuffered``), ``end_ms`` the ``end_frame`` block; ``apply_ms``,
+        #: ``read_ms`` and ``enqueue_ms`` are the parts of those the caller owns.
+        #: Without this the only number a caller can see is the total, and every
+        #: "is it the readback or the engine frame?" question becomes a guess.
+        self.last_timing: dict[str, float] = {}
         self._pending: dict[int, Snapshot] = {}
         self._initial_priming_frames = {"SingleBuffered": 0, "DoubleBuffered": 1, "TripleBuffered": 2}[buffering_mode]
         self._discard_reads = self._initial_priming_frames
@@ -172,41 +186,76 @@ class SpearRenderPort:
     def submit(self, snapshot: Snapshot) -> list[Capture]:
         if not self._primed:
             raise RuntimeError("call SpearRenderPort.prime() before buffered submits")
-        if self.buffering_mode == "SingleBuffered" and self.bind_frame_metadata is None:
+        if (self.capture_enabled
+                and self.buffering_mode == "SingleBuffered"
+                and self.bind_frame_metadata is None):
             raise RuntimeError(
                 "single-buffered business submits require bind_frame_metadata; "
                 "read_pixels() alone cannot prove commit identity"
             )
+        started = time.perf_counter()
         data_bundle = None
-        if self.buffering_mode == "SingleBuffered":
+        apply_ms = read_ms = enqueue_ms = 0.0
+        if self.capture_enabled and self.buffering_mode == "SingleBuffered":
             self._pending[snapshot.commit.commit_id] = snapshot
         with self.instance.begin_frame():
             self.set_game_paused(False)
             self._reset_metadata_in_frame()
-            if self.bind_frame_metadata is not None:
+            # ``bind_frame_metadata`` must be called for SingleBuffered only.
+            # The UE component keeps identity in a FIFO: both SpFuncs push, and
+            # readback_metadata() pops the oldest.  Buffered modes already push
+            # through ``_enqueue_copy`` -> ``enqueue_copy_metadata``, so binding
+            # as well pushes twice per iteration while only one readback pops --
+            # the queue shifts by one and the first business frame comes back
+            # paired with a priming frame's identity (measured: KeyError on
+            # commit_id 1, first frame of a --buffering triple run).
+            if (self.capture_enabled
+                    and self.buffering_mode == "SingleBuffered"
+                    and self.bind_frame_metadata is not None):
                 self.bind_frame_metadata(snapshot)
+            inner = time.perf_counter()
             self.apply_snapshot(snapshot)
-            if self.buffering_mode == "TripleBuffered":
-                data_bundle = self.capture_component.read_pixels()
-                self._enqueue_copy(snapshot)
-            elif self.buffering_mode == "DoubleBuffered":
-                self._enqueue_copy(snapshot)
-            else:
+            apply_ms = 1000.0 * (time.perf_counter() - inner)
+            if not self.capture_enabled:
                 pass
+            elif self.buffering_mode == "TripleBuffered":
+                inner = time.perf_counter()
+                data_bundle = self.capture_component.read_pixels()
+                read_ms = 1000.0 * (time.perf_counter() - inner)
+                inner = time.perf_counter()
+                self._enqueue_copy(snapshot)
+                enqueue_ms = 1000.0 * (time.perf_counter() - inner)
+            elif self.buffering_mode == "DoubleBuffered":
+                inner = time.perf_counter()
+                self._enqueue_copy(snapshot)
+                enqueue_ms = 1000.0 * (time.perf_counter() - inner)
 
+        begin_ms = 1000.0 * (time.perf_counter() - started)
         capture = None
         with self.instance.end_frame():
-            if self.buffering_mode in {"SingleBuffered", "DoubleBuffered"}:
+            if self.capture_enabled and self.buffering_mode in {
+                    "SingleBuffered", "DoubleBuffered"}:
+                inner = time.perf_counter()
                 data_bundle = self.capture_component.read_pixels()
+                read_ms = 1000.0 * (time.perf_counter() - inner)
             self.set_game_paused(True)
             # readback_metadata() is an SpFunc, i.e. a game-thread entry point,
             # and SPEAR only accepts those inside a begin_frame()/end_frame()
             # block.  Pairing the readback with its metadata therefore has to
             # happen in this transaction, not after it.
-            capture = self._consume_readback(data_bundle)
+            if self.capture_enabled:
+                capture = self._consume_readback(data_bundle)
+        end_ms = 1000.0 * (time.perf_counter() - started) - begin_ms
 
-        if self.buffering_mode != "SingleBuffered":
+        if self.capture_enabled and self.buffering_mode != "SingleBuffered":
             self._pending[snapshot.commit.commit_id] = snapshot
+        self.last_timing = {
+            "begin_ms": begin_ms,
+            "end_ms": end_ms,
+            "apply_ms": apply_ms,
+            "read_ms": read_ms,
+            "enqueue_ms": enqueue_ms,
+        }
         return [capture] if capture is not None else []
 
     def _reset_metadata_in_frame(self) -> None:

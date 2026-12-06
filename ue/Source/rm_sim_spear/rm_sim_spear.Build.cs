@@ -18,6 +18,12 @@ public class rm_sim_spear : SpModuleRules
         SP_LOG_CURRENT_FUNCTION();
 
         PublicDependencyModuleNames.AddRange(new string[] {"SpCore"});
-        PrivateDependencyModuleNames.AddRange(new string[] {});
+        // StaticMeshDescription/MeshDescription are runtime modules: they are
+        // what lets the glTF loader build a UStaticMesh at runtime without an
+        // editor import or a cook (see docs/asset_pipeline.md).
+        PrivateDependencyModuleNames.AddRange(new string[] {
+            "StaticMeshDescription",
+            "MeshDescription"
+        });
     }
 }

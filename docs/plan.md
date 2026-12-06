@@ -1,12 +1,35 @@
 # rm_sim_spear 计划
 
-> 状态:**草案 v1**(基于 2026-09 的方案讨论)
-> 输入:`~/spear`(基座)、`~/rm_sim` 与 `~/rm_sim_rune`(弃案:引用内容,不继承实现选型)
-> 相关:[`architecture.md`](architecture.md)、[`decisions.md`](decisions.md)、[`projectile.md`](projectile.md)、[`reuse.md`](reuse.md)、[`risks.md`](risks.md)
+> 状态：**草案 v2**（2026-10-22 修订；v1 的 UE 路线保留为历史）
+> 输入：`~/spear`（基座）、`~/rm_sim` 与 `~/rm_sim_rune`（弃案：引用内容，不继承实现选型）
+> 相关：[`architecture.md`](architecture.md)、[`decisions.md`](decisions.md)、[`use_cases.md`](use_cases.md)、[`sil_architecture.md`](sil_architecture.md)、[`training_evaluation.md`](training_evaluation.md)、[`analysis_plan.md`](analysis_plan.md)、[`arena1_comparison.md`](arena1_comparison.md)、[`projectile.md`](projectile.md)、[`reuse.md`](reuse.md)、[`risks.md`](risks.md)
 
 ---
 
-## 1. 目标与边界
+## 0. 2026-10-22 修订：当前主线
+
+**定位**：不是通用 RM 仿真器，而是 **“真代码在环（电控/视觉/导航/决策）+ 测量/回放分析”**。
+
+- **UE/SPEAR**：冻结为**可选渲染后端**（D13），只在明确的图像实验里用；
+- **Godot**：只做渲染/可视化；**MuJoCo**：需要物理时的唯一权威（D14）；
+- **Arena-1**：外部世界/对手/裁判/评估源，只消费不 fork（D15）；
+- **分析**：PnP/EKF 等测量级归因用测量/回放/蒙特卡洛，不用重仿真（D16）。
+
+**当前里程碑**：
+
+| 里程碑 | 内容 | 验收 |
+|---|---|---|
+| **M0 总线+场景** | SimClock / EventQueue / Scenario DSL / Recorder；headless | 一段场景可回放、逐字节一致 |
+| **M1 电控 SIL** | Renode ELF + 虚拟电机/IMU/裁判 + CAN | 1 kHz、确定性 |
+| **M2 导航 SIL** | 真 ROS2 栈 + 噪声里程计/点云 + 2027 地图 | 隧道/坡道跑通 |
+| **M3 视觉+决策** | L2a 注入检测 + 真状态机/BT | 延迟/失效可归因 |
+| **M4 全栈** | 四域同场景 + 对手 + 故障注入 | 60 s 可回放 |
+
+详见 [`sil_architecture.md`](sil_architecture.md) §8。
+
+> 环境/Godot/worktree 的未决项见 [`wip_godot_env.md`](wip_godot_env.md)（临时，稳定后合并）。
+
+> **旧路线**：§5 的 UE/SPEAR 阶段 0–8 是 v1 历史路线，保留作参考，不再作为当前计划。
 
 ### 1.1 要什么
 
@@ -124,7 +147,9 @@ rm_sim_spear/
 
 ---
 
-## 5. 阶段路线图
+## 5. 阶段路线图（v1 历史路线，保留作参考）
+
+> **当前主线见 §0。** 下表是 UE/SPEAR 时代的路线，不再作为当前计划。
 
 每个阶段以**一个能演示的东西 + 一条可测的验收**结束。
 
@@ -158,6 +183,8 @@ rm_sim_spear/
 | **D10** | URDF 流水线 | URDF 单一描述源 → MuJoCo(MJCF)+ UE(visual) | 阶段 2 | [`architecture.md`](architecture.md) |
 
 ---
+
+> D11–D16（SIL、UE 冻结、Godot/MuJoCo、Arena 只消费、分析优先）见 [`decisions.md`](decisions.md)。
 
 ## 7. 与两个弃案的关系
 

@@ -11,7 +11,7 @@
 | UE 5.8 引擎源码/安装 | `/home/coffee/Linux_Unreal_Engine_5.8.0` |
 | UE 项目 | `ue/rm_sim_spear.uproject`（默认地图 `/Game/creo_stp.creo_stp`） |
 | UE 内容（git submodule） | `ue/Content` → `github.com/coffee-xzm/rm_sim_content`（Git LFS） |
-| 机器人 CAD 源 | `assets/总装_urdf`、`assets/新烧饼底盘2装电器设备_urdf`（STL 是二进制，见 `.claudeignore`） |
+| 机器人 CAD 源 | `assets/26步4`、`assets/新烧饼底盘2装电器设备_urdf`（STL 是二进制，见 `.claudeignore`） |
 | 相关项目（只作验收标准参考） | `~/rm_sim_rune`（`CLAUDE.md` 定义能量机关时序/灯效/环数） |
 
 **引擎源码只在被明确要求时搜索**（上游 `agents.user.md.example` 的规则）。要引用 UE 行为时，先把结论写进 `docs/`，避免下次再翻源码。
@@ -164,7 +164,20 @@ env DISPLAY=:1 PYTHONPATH=. /home/coffee/miniconda3/envs/spear-env/bin/python -u
   tools/run_physics_sim.py --frames 2 --settle-frames 1 --view fixed \
   --width 256 --height 256 --dump-binding --output-dir /tmp/rm_sim_spear_dump
 
+# 遥控/操作手层（详见 docs/teleop.md）：WASD + 鼠标 + Q(云台直立/躺平) + C(自旋) + 左右键
+# 会开两个窗口：MuJoCo viewer 出画面，RM Teleop 小窗口收键鼠（先点它让指针进去）
+env DISPLAY=:1 PYTHONPATH=. /home/coffee/miniconda3/envs/spear-env/bin/python -u \
+  tools/run_teleop.py --viewer
+
+# 无头回放同一套控制层（agent 用这个；不要开 glfw 窗口）
+PYTHONPATH=. /home/coffee/miniconda3/envs/spear-env/bin/python \
+  tools/run_teleop.py --headless --script tests/data/teleop_demo.json \
+  --target 4.0 2.0 0.3 --save-dir /tmp/teleop_demo --save-every 20
+
 # 离线单测
+# 完整套件要用 conda 环境（有 mujoco）：
+PYTHONPATH=. /home/coffee/miniconda3/envs/spear-env/bin/python -m unittest discover -s tests -q
+# 系统 python 没有 mujoco/yacs：404 tests，其中 9 个 import spear 的 CLI 用例会 error（环境问题）
 PYTHONPATH=. python3 -m unittest discover -s tests
 ```
 

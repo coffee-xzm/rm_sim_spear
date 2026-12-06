@@ -1301,9 +1301,10 @@ def main(argv=None) -> int:
             pose_actors = {name: link_actors[name] for name in wanted}
         # Parents before children: the imported anchors are attached to their
         # URDF parent, so a child posed first is dragged by the parent's move.
+        # make_scene_pose_synchronizer derives that order from the plan itself.
         pose_sync = make_scene_pose_synchronizer(
-            pose_actors, spear.math, world_offset_cm=tuple(args.world_offset_cm),
-            order=link_application_order(plan, pose_actors),
+            pose_actors, spear.math, plan=plan,
+            world_offset_cm=tuple(args.world_offset_cm),
             use_send_async=not args.sync_pose)
         control = (float(args.drive_wheels),) * physics.model.nu
         print(json.dumps({

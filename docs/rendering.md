@@ -242,7 +242,7 @@ Lumen/光追/VSM/DF）不变。
   自己的锚点走**，且都在地板以下 → 贡献 0 像素。模板与子件的 `bHidden` 都实测为 1，`hide_template` 本身没问题。
 - **四个锚点是空的**：`armor_link_1..4` 是绑定时为找不到导入视觉而 spawn 的空 Actor（无 tag、bounds 为 0）。
   关卡 tag 词表里也只有 `MuJoCoBody`/`RobotLink` 各 9 个（正好是非装甲的 9 个 link），**没有任何装甲寻址**。
-- **真正的装甲几何一直在 URDF 里，但它不是我们要的那个**：`assets/总装_urdf/总装.urdf` 的
+- **真正的装甲几何一直在 URDF 里，但它不是我们要的那个**：`assets/26步4/总装.urdf` 的
   `armor_link_1..4` 各带 1 个 visual，同一个 mesh `RoboMaster_装甲模块_AM02_2019_默认_3b8758646d00fab6.stl`
   （1.7 MB，文件在位），四个 link 的 `origin_ue_cm` 分别是 (15.3, 56.5, 6.9)、( −14.2, 28.3, 2.6)、
   (15.3, 1.1, 4.6)、(42.0, 28.3, 6.9) —— 正好绕 74×67 cm 底盘的前/后/左/右四面。**导入脚本按设计跳过了它们**：
@@ -322,6 +322,32 @@ Lumen/光追/VSM/DF）不变。
 退化为稳定排序），`run_physics_sim.py` 把它传给 `make_scene_pose_synchronizer`。
 **实测修复后**：13 个 link 的 `实际世界 − 喂入 pose` 全部为 **0.0 cm**（含 4 个装甲与 `cam_link_8`）。
 离线测试 165 项通过（新增 5 项：顺序被尊重、缺省仍按字典序、未列入名字的稳定位置、父先子后、环/未知父节点）。
+
+> **补记（2026-10-11）：当时这个修法只接到了 `run_physics_sim.py`，交互入口一直是坏的。**
+> `make_scene_pose_synchronizer` 的 `order` 是可选参数，缺省走
+> `link_application_order({"links": []}, link_actors)`，也就是**字典序**。于是"忘了传 plan"的调用点
+> 静默退回有 bug 的排序，不报错、不打日志：`tools/run_spear_sim.py` 从 §8.4 起一直如此，
+> `tools/test_urdf_views.py` 也是。
+>
+> 症状是**"速度一快，装甲板像没刚性连接、跟不上"**。误差恒定为一帧的父节点位移，不是累积的：
+> 锁步（`run_spear_sim.py` 每帧只推进 2 ms 仿真时间）下亚毫米，看不见；实时模式
+> （`run_spear_realtime.py` 每帧约 100 ms）下是厘米级，一眼就看得出来。
+>
+> 为什么既有验收抓不到：`--verify-armor-links` 的 `check_attachment()` 量的是
+> **克隆体相对自己锚点**的偏移，而锚点自己有没有被父节点拖走它根本不看——那正是本 bug 的位置。
+> 要抓这条，得量"**锚点实际世界坐标 vs 喂入的 pose**"（§8.4 表格里那个"差"列）。
+>
+> 现在的防线：
+> - `plan=` 在 `make_scene_pose_synchronizer` 上改成**必填**，漏传即 `TypeError`，不可能再静默退化；
+> - 三个调用点（`run_spear_sim.py` / `run_physics_sim.py` / `test_urdf_views.py`）全部补全；
+> - `run_spear_sim.py` 每次运行打一行 `{"event": "pose_order", ...}`，含 `order` 与
+>   `posed_after_own_parent`（**应为空**），顺序问题从此在日志里可查；
+> - `tests/test_pose_sync.py::SceneSynchronizerOrderTests` 用**真实的**
+>   `generated/urdf/总装/scene_binding_plan.json` 钉住"`armor_link_*` 在 `base_link` 之后、
+>   `cam_link_8` 在 `link_7` 之后"。
+>
+> 实测（2026-10-11，无头，`--frames 3`）：
+> `{"event":"pose_order","links":13,"order":["base_link","armor_link_1",...,"cam_link_8","link_1",...],"posed_after_own_parent":[]}`。
 
 ### 8.5 "没有材质的圆" = 引擎默认 Pawn 的占位球（不是关卡道具）
 

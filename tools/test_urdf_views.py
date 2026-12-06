@@ -1159,7 +1159,7 @@ def main() -> None:
                 + ", ".join(missing_pose_links)
                 + "; regenerate mujoco.urdf with fusestatic=false"
             )
-        pose_sync = make_scene_pose_synchronizer(link_actors, spear.math)
+        pose_sync = make_scene_pose_synchronizer(link_actors, spear.math, plan=plan)
         run_id = uuid4().hex
         zero_control = (0.0,) * physics.model.nu
         print(json.dumps({

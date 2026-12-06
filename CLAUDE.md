@@ -7,6 +7,7 @@
 - [`docs/agents.style_guide.md`](docs/agents.style_guide.md) — 写代码或审 diff 前读。
 - [`docs/rendering.md`](docs/rendering.md) — 采集链路、与 SPEAR 示例工程的画质/流畅度对比、显存取舍。
 - [`docs/render_budget.md`](docs/render_budget.md) — 显存与帧时间的实测杠杆、分级降载路线（改渲染参数或场景/材质前先读）。
+- [`docs/rm_rules/`](docs/rm_rules/) — 比赛相关规则，涉及到对比赛需求理解，如果缺少信息可以读。
 - 项目既有文档（[`docs/architecture.md`](docs/architecture.md)、[`docs/decisions.md`](docs/decisions.md)、[`docs/urdf_workflow.md`](docs/urdf_workflow.md) 等）与 `agents*.md` 冲突时，前者为准：它们是被用户批准的决策。
 
 `.claudeignore` 与 `.gitignore` 相互独立，不要同步。其用途是把 agent 挡在大型二进制/第三方/生成树之外（`ue/Content`、`ue/**/Binaries`、`*.uasset`、`assets/**/*.stl`、缓存目录）。即使工具本身不强制 `.claudeignore`，也不要读、不要改这些路径里的文件；需要了解资产内容时，走 Unreal Editor 的 Python API 或本项目 `tools/` 里的检查脚本。

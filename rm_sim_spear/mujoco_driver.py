@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import math
 import struct
 from pathlib import Path
 from typing import Sequence
@@ -45,6 +46,60 @@ ARENA_GEOM_PREFIX = "arena_"
 #: *reference*, so it stays in the visible group: hiding it would leave the
 #: viewer with a robot standing on nothing.
 ARENA_GROUND_GEOM = "arena_ground"
+
+
+@dataclass(frozen=True)
+class GimbalMechanism:
+    """The gimbal joint chain, including the yaw joint the export lost.
+
+    The SolidWorks export writes the yaw joint (``link_5`` -> ``link_6``) as
+    ``fixed``.  What survives is two pitch hinges about the same lateral axis
+    (the primary/stow pitch and the launcher pitch), so the model can only move
+    the turret up and down -- measured over the whole exported joint range, the
+    camera's azimuth is constant.  The yaw axis is the local ``z`` of
+    ``link_6``; recovering the hinge is one MjSpec call, because MuJoCo only
+    needs the joint to be added to the body it rotates.
+
+    The exported ranges are also the *stowed* ranges and must be widened: the
+    primary pitch stops at 0.75 rad but the upright pose is 1.642 rad
+    (94.04 deg), and the launcher pitch stops at 0.30 rad but the working pitch
+    is -1.642 rad (the two pitches cancel, so the barrel keeps its assembled
+    direction).  See ``docs/teleop.md`` section 5.
+    """
+
+    stow_joint: str = "link_5_joint"
+    yaw_body: str = "link_6"
+    yaw_joint: str = "gimbal_yaw_joint"
+    yaw_axis_local: tuple[float, float, float] = (0.0, 0.0, 1.0)
+    pitch_joint: str = "link_7_joint"
+    #: Primary pitch travel: flat (0) to upright (1.642 rad), plus margin.
+    stow_range: tuple[float, float] = (0.0, 1.67)
+    #: Launcher pitch travel: upright working pitch is -1.642 rad, plus the
+    #: operator's +/- elevation offset.
+    pitch_range: tuple[float, float] = (-2.10, 0.50)
+    yaw_range: tuple[float, float] = (-math.pi, math.pi)
+
+
+def recover_gimbal_joints(spec: "mujoco.MjSpec",
+                          mechanism: GimbalMechanism) -> "mujoco.MjSpec":
+    """Add the exported-away yaw hinge and widen the two pitch ranges."""
+    body = spec.body(mechanism.yaw_body)
+    if body is None:
+        raise ValueError(f"gimbal yaw body not found: {mechanism.yaw_body!r}")
+    joint = body.add_joint()
+    joint.name = mechanism.yaw_joint
+    joint.type = mujoco.mjtJoint.mjJNT_HINGE
+    joint.axis = list(mechanism.yaw_axis_local)
+    joint.limited = True
+    joint.range = list(mechanism.yaw_range)
+    for name, limits in ((mechanism.stow_joint, mechanism.stow_range),
+                         (mechanism.pitch_joint, mechanism.pitch_range)):
+        target = spec.joint(name)
+        if target is None:
+            raise ValueError(f"gimbal joint not found: {name!r}")
+        target.limited = True
+        target.range = list(limits)
+    return spec
 
 
 @dataclass(frozen=True)
@@ -166,6 +221,15 @@ class PhysicsOptions:
 
     arena_scene_drop_geoms: tuple[str, ...] = ()
     """Geom names to delete from :attr:`arena_scene`; see that field."""
+
+    gimbal: "GimbalMechanism | None" = None
+    """Recover the gimbal joints the SolidWorks export dropped.
+
+    ``None`` keeps the exported chain, which has no yaw at all.  Passing a
+    :class:`GimbalMechanism` adds the yaw hinge to ``link_6`` and widens the two
+    pitch ranges to their working travel; the ideal teleop backend then drives
+    ``link_5_joint`` / the yaw joint / ``link_7_joint`` as real joint positions.
+    """
 
     root_pos_m: tuple[float, float, float] = (0.0, 0.0, 0.0)
     """Where the root body starts, in the model frame.
@@ -338,7 +402,13 @@ class PhysicsOptions:
             # was assumed to pass through z = 0.
             if tuple(self.root_pos_m) != (0.0, 0.0, 0.0):
                 body.pos = list(self.root_pos_m)
-            body.add_freejoint()
+            free = body.add_freejoint()
+            # The kinematic-body rewrite below re-orders bodies (and therefore
+            # qpos): a free joint's qpos address can no longer be assumed to be
+            # 0, so name it and look it up instead of indexing qpos[:7] blindly.
+            free.name = FREE_BASE_JOINT
+        if self.gimbal is not None:
+            recover_gimbal_joints(spec, self.gimbal)
         for name in self.driven_joints:
             if spec.joint(name) is None:
                 raise ValueError(f"driven joint not found in model: {name!r}")
@@ -357,7 +427,14 @@ class PhysicsOptions:
                 if self.joint_armature:
                     joint.armature = self.joint_armature
                 if self.joint_damping:
-                    joint.damping = [self.joint_damping] * 3
+                    # MuJoCo's joint damping is a 3-vector for ball joints, and
+                    # for a hinge it weights the three components as 1, 3 and 9
+                    # (measured on 3.14.0: ``damping="2 2 2"`` on a hinge gives
+                    # 26 Nm.s, not 2).  Writing the value three times therefore
+                    # silently applies 13x the requested damping -- which is why
+                    # the wheels needed ``--drive-wheels`` of 6 rad/s to move at
+                    # all.  Put the value on the first component only.
+                    joint.damping = [self.joint_damping, 0.0, 0.0]
         # Before simple_collision(), which mutes the export's <collision> set:
         # afterwards there is no longer any way to tell a collider from a
         # visual, and the muted mesh would keep burying the robot.
@@ -557,7 +634,22 @@ def _quat_from_z_to(axis: Sequence[float]) -> list[float]:
     return [scale / 2.0, cross[0] / scale, cross[1] / scale, cross[2] / scale]
 
 
+#: Name of the free joint that :attr:`PhysicsOptions.free_base` adds.
+FREE_BASE_JOINT = "free_base"
+
+
+def free_base_qpos_adr(model) -> int:
+    """First qpos index of the free base joint; raises if there is none."""
+    joint_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, FREE_BASE_JOINT)
+    if joint_id < 0:
+        raise ValueError(
+            f"model has no {FREE_BASE_JOINT!r} joint; build it with "
+            "PhysicsOptions(free_base=True)")
+    return int(model.jnt_qposadr[joint_id])
+
+
 class MujocoDriver:
+
     def __init__(self, model: mujoco.MjModel, steps_per_frame: int):
         if steps_per_frame < 1:
             raise ValueError("steps_per_frame must be positive")
@@ -590,11 +682,23 @@ class MujocoDriver:
         mujoco.mj_forward(self.model, self.data)
         self.physics_step = 0
 
-    def step(self, control: Sequence[float] = ()) -> None:
-        if len(control) != self.model.nu:
-            raise ValueError(f"expected {self.model.nu} actuator controls, got {len(control)}")
-        if self.model.nu:
-            self.data.ctrl[:] = control
+    def forward(self) -> None:
+        """Recompute derived quantities without stepping (after editing qpos/qvel)."""
+        mujoco.mj_forward(self.model, self.data)
+
+    def step(self, control: Sequence[float] | None = ()) -> None:
+        """Advance one control frame.
+
+        ``control=None`` keeps whatever is already in ``data.ctrl``, which is how
+        a backend that writes ``data.ctrl`` itself (the teleop backend) drives
+        this driver without copying the values into a list and back.
+        """
+        if control is not None:
+            if len(control) != self.model.nu:
+                raise ValueError(
+                    f"expected {self.model.nu} actuator controls, got {len(control)}")
+            if self.model.nu:
+                self.data.ctrl[:] = control
         for _ in range(self.steps_per_frame):
             mujoco.mj_step(self.model, self.data)
         self.physics_step += self.steps_per_frame

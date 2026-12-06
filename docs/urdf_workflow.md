@@ -2,12 +2,20 @@
 
 本文针对 `assets/` 中的两个机器人 URDF，定义同一份结构如何进入 MuJoCo，并在 UE5 中生成可替换的视觉装配体。
 
+> **另一条路**：不经过编辑器导入、不存关卡、不 cook 的运行时链路见 [`asset_pipeline.md`](asset_pipeline.md)；本文保留的是"导入进关卡"的流程与它的踩坑记录。
+
 ## 当前模型
 
 | 文件 | link | joint | 结构特点 |
 |---|---:|---:|---|
-| `assets/总装_urdf/总装.urdf` | 13 | 12 | 四个连续轮、云台旋转链、四个装甲 link |
+| `assets/26步4/总装.urdf` | 13 | 12 | 四个连续轮、云台旋转链、四个装甲 link |
 | `assets/新烧饼底盘2装电器设备_urdf/新烧饼底盘2装电器设备.urdf` | 9 | 8 | 四个连续轮、四个装甲 link |
+
+> **2026-10-21 资产目录改名**：`assets/总装_urdf/` 已重命名为 `assets/26步4/`。
+> `generated/urdf/总装/` 下的 `manifest.json`、`mujoco.urdf` 和 `scene_binding_plan.json`
+> 已按"先落到 `/tmp/gencheck`、再只装生成物、保留手工 `ue_overrides.json`、重算绑定计划并 diff"
+> 的流程重生成，mesh 绝对路径随之更新；`generated/urdf/总装/scene_binding_plan.json` 的
+> `manifest` 字段现在是 `assets/26步4/总装.urdf`。以后再改目录名，走同一条流程，不要手改生成物。
 
 两个文件都是装配导出结果：一个 link 可能包含数百个 visual/collision mesh。URDF 中的 STL 作为 MuJoCo 几何输入；UE 视觉可以继续使用 URDF mesh，也可以用 `ue_overrides.json` 替换为已有的 StaticMesh、Blueprint 或空节点。
 
@@ -15,7 +23,7 @@
 
 ```bash
 python -m pipeline.urdf_manifest \
-  assets/总装_urdf/总装.urdf \
+  assets/26步4/总装.urdf \
   assets/新烧饼底盘2装电器设备_urdf/新烧饼底盘2装电器设备.urdf \
   --output-root generated/urdf
 ```
@@ -33,7 +41,7 @@ link 的 body 以便 UE 锚点也能获得位姿。`tools/run_spear_sim.py` 不�
 >
 > ```bash
 > # 1) 先落到临时目录，拿到生成物
-> python -m pipeline.urdf_manifest assets/总装_urdf/总装.urdf --output-root /tmp/gencheck
+> python -m pipeline.urdf_manifest assets/26步4/总装.urdf --output-root /tmp/gencheck
 > # 2) 只装生成物，ue_overrides.json 手工改（唯一需要同步的生成字段是 ignored_meshes）
 > cp /tmp/gencheck/总装/manifest.json  generated/urdf/总装/manifest.json
 > cp /tmp/gencheck/总装/mujoco.urdf    generated/urdf/总装/mujoco.urdf
@@ -1098,6 +1106,71 @@ PYTHONPATH=. python -m pipeline.scene_binding_plan \
   翻译器导入时自身会做一次 Y 镜像（实测：资产 bounds 与 `D·100·v_urdf` 完全一致，
   误差 0.0）。导入器自带这个自检并写进报告（`geometry_check.ok`），位姿换算用
   `location = D·100·t`、`rotation = D·R·D`（`D = diag(1,-1,1)`）。
+
+#### 同一关卡里的多个机器人：撞名自动改名（2026-10-16 实测）
+
+设计上**一个关卡可以放多个机器人**，最后用哪个由配置声明（跑哪份计划/manifest）。问题是两个机器人
+在 `creo_stp` 里共用大部分 link 名——`总装` 有 `base_link`、`link_1..7`、`cam_link_8`、
+`armor_link_1..4`；`新烧饼底盘2装电器设备` 有 `base_link`、`link_1..4`、`armor_link_1..4`；
+**9 个名字完全重合**。
+
+撞名不是"报个错"那么客气，而是**静默绑错对象**：`_find_actor` 先按名字查，命中多个时
+`next(iter(matches.values()))` 任取一个；`-game` 下 stable name 不是标签、名字查不到，就退化到
+tag，而 `_find_actor_by_tag` 对多匹配直接抛 `ambiguous actor tag`。两种都不好用。
+
+**规则**：导入器把"已被另一个机器人锚点占用的 link 名"改成 `名字_5位哈希`
+（`sha1(robot)[:5]`，确定性的，所以重复导入得到同一批名字）：
+
+| 机器人 | `base_link` 锚点 |
+|---|---|
+| `总装`（先导入） | `base_link` |
+| `新烧饼底盘2装电器设备` | `base_link_3a1f9` |
+
+- `MuJoCoBody=`／`RobotLink=`／Actor 标签一律用**改名后**的名字；`RMSimLink=<原 link>` 与
+  `RMSimRobot=<机器人>` 保留，所以"这个锚点属于谁、是哪一节"仍然能从关卡本身读出来。
+- 导入器把 `link -> actor_name` 写进 `generated/urdf/<robot>/imported_anchors.json`
+  （`--no-save` 时不写，否则记录会与关卡不符）。
+- `pipeline.scene_binding_plan` 自动读**同目录**下这个文件，只把**被改名的** link 写进
+  `links[].actor_name`。所以单机器人关卡的计划一字不变——实测 `总装` 的计划重新生成后**逐字节相同**。
+- 绑定时 `actor_name` 优先、缺省回落 link 名；但 `link_actors` 仍按 **link 名** 索引，因为位姿循环
+  喂进去的是 MuJoCo body 名（`link_application_order` 的父先子后顺序也按 link 名算）。
+
+**验收**：`tools/validate_ue_binding.py` 现在在 `link_hierarchy` 模式下**也要求每个 link 锚点都在关卡里**，
+它同时抓两种失败：计划里的名字不存在（`missing`）和两个机器人共用一个名字（`duplicates`）。
+实测（两个机器人都导入后，关卡 1982 个 Actor）：
+
+| 计划 | `ready` | `missing` | `duplicates` |
+|---|---|---|---|
+| `总装`（13 个 link） | true | [] | [] |
+| `新烧饼底盘2装电器设备`（9 个 link，全部改名） | true | [] | [] |
+
+顺带一条：`"camera": null` 现在和 `"armor"` 的 `{"enabled": false}` 一样是**显式关闭**，不再产生
+`no links matched camera.link_regex` 警告。绑定器把计划里任何 warning 都当致命错误，而"这个 URDF
+根本没有相机"是配置声明的事实、不是缺陷（新烧饼只有 4 个轮子和 4 块装甲板）。没有相机就没有相机，
+不去编一个。
+
+**装甲一律用关卡自带的模板**（2026-10-16）。不管 URDF 自己带不带装甲 mesh，四个 `armor_link_*`
+都走同一套处理，和 `总装` 一字不差：
+
+- `links.armor_link_*.visual_source = "ue_asset"`，`ue_asset` 列关卡自带的四块
+  `前哨站_body{36,398,37,38}`（板 + 灯条），`local_transform` 用同一个手调值
+  `xyz_m = (-0.303615, -0.035528, -1.383381)`、`rpy_rad = (-1.596976, 0.261799, 0)`
+  （来历见上文"装甲摆放"：组根相对装配 + 用户手摆的 +15° pitch 烘焙进子件）；
+- `scene_bindings.armor.enabled = false`，所以计划里 `armor: []`，运行时**不再**克隆 `Scene/armor`；
+- 导入器仍然把 `armor_link_*` 留在 `--skip-links` 里（压掉 URDF 自带的装甲 mesh），
+  **非 `urdf` 的 override 优先于 skip**，所以锚点照样建、模板资产照样挂上去。
+
+实测（`新烧饼底盘2装电器设备` 重新导入，`placed_visuals 901`、`placement_error_count 0`、
+`saved_level true`）：四个 `armor_link_*_3a1f9` 锚点各 4 个子件，相对变换全部是
+
+```text
+relative_location_cm  = (-30.3615, 3.5528, -138.3381)
+relative_rotation_deg = (-91.5, -15, 0)
+```
+
+与 `总装` 的 `armor_anchor_readback.json` **逐位相同**——"一样的处理"是可量的，不是说法。
+（回读脚本：`tmp/armor_readback_robot.py`，按 `generated/urdf/<robot>/imported_anchors.json`
+定位改名后的锚点。）
 
 运行时（`scene_bindings.robot.mode = "link_hierarchy"`）在 [spear_scene_binding.py](../rm_sim_spear/spear_scene_binding.py) 中：
 从计划新增的 `links`（13 条，带 parent/joint/origin）为**每个 link** 解析锚点（先按 stable name，

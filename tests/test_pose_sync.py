@@ -147,6 +147,86 @@ class LinkApplicationOrderTests(unittest.TestCase):
         self.assertEqual(link_application_order({"links": []}, {"b", "a"}), ["a", "b"])
 
 
+class SceneSynchronizerOrderTests(unittest.TestCase):
+    """``make_scene_pose_synchronizer`` must take its order from the plan.
+
+    Regression, and the reason the failure looks like a physics bug: the
+    function used to default ``order`` to
+    ``link_application_order({"links": []}, link_actors)`` -- a flat
+    alphabetical sort.  On this robot ``armor_link_*`` sorts before ``base_link``
+    and ``cam_link_8`` before ``link_5``/``link_6``/``link_7``, so every armor
+    plate and the camera mount was posed **before** its parent and then dragged
+    by the parent's same-frame move.
+
+    The error is one frame of parent displacement, so it is invisible at the
+    lockstep cadence (2 ms of simulated time per UE frame in
+    ``tools/run_spear_sim.py``) and obvious at the real-time one (~100 ms per
+    frame in ``tools/run_spear_realtime.py``) -- which is what "the armor plates
+    cannot keep up" was.
+    """
+
+    PLAN = {
+        "links": [
+            {"name": "base_link", "parent": None},
+            {"name": "link_5", "parent": "base_link"},
+            {"name": "link_6", "parent": "link_5"},
+            {"name": "link_7", "parent": "link_6"},
+            {"name": "cam_link_8", "parent": "link_7"},
+            {"name": "armor_link_1", "parent": "base_link"},
+            {"name": "armor_link_2", "parent": "base_link"},
+        ],
+    }
+
+    def _synchronizer(self, plan):
+        from rm_sim_spear.spear_scene_binding import make_scene_pose_synchronizer
+
+        actors = {entry["name"]: object() for entry in plan["links"]}
+        # spear_math is only touched when a pose is applied, which this never
+        # does: the order is fixed at construction.
+        return make_scene_pose_synchronizer(actors, None, plan=plan)
+
+    def test_the_plan_is_required(self):
+        # An optional plan is what made the wrong fallback reachable: the
+        # TypeError is the guard, so it has to be pinned.
+        from rm_sim_spear.spear_scene_binding import make_scene_pose_synchronizer
+
+        with self.assertRaises(TypeError):
+            make_scene_pose_synchronizer({"base_link": object()}, None)
+
+    def test_a_flat_sort_would_put_the_armor_before_the_chassis(self):
+        names = [entry["name"] for entry in self.PLAN["links"]]
+        self.assertLess(sorted(names).index("armor_link_1"),
+                        sorted(names).index("base_link"))
+        self.assertLess(sorted(names).index("cam_link_8"),
+                        sorted(names).index("link_7"))
+
+    def test_every_child_is_posed_after_its_parent(self):
+        order = list(self._synchronizer(self.PLAN).order)
+        parents = {entry["name"]: entry["parent"] for entry in self.PLAN["links"]}
+        for name, parent in parents.items():
+            if parent is None:
+                continue
+            self.assertLess(order.index(parent), order.index(name),
+                            f"{name} must be posed after {parent}")
+
+    def test_the_real_plan_orders_the_armor_after_the_chassis(self):
+        # The generated plan is the artefact the tools actually load, so the
+        # invariant is checked on it and not only on a synthetic tree.
+        import json
+        from pathlib import Path
+
+        path = (Path(__file__).resolve().parents[1] / "generated" / "urdf"
+                / "总装" / "scene_binding_plan.json")
+        if not path.is_file():
+            self.skipTest(f"generated plan not present: {path}")
+        plan = json.loads(path.read_text(encoding="utf-8"))
+        sync = self._synchronizer(plan)
+        order = list(sync.order)
+        for name in ("armor_link_1", "armor_link_2", "armor_link_3", "armor_link_4"):
+            self.assertLess(order.index("base_link"), order.index(name))
+        self.assertLess(order.index("link_7"), order.index("cam_link_8"))
+
+
 
 class AttachmentCheckTests(unittest.TestCase):
     """The two-pose test that proves an armor clone follows its own link."""

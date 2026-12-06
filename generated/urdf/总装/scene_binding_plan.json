@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "robot": "总装",
-  "manifest": "/home/coffee/rm_sim_spear/assets/总装_urdf/总装.urdf",
+  "manifest": "/home/coffee/rm_sim_spear/assets/26步4/总装.urdf",
   "robot_visual": {
     "link": "base_link",
     "actor_name": null,

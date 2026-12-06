@@ -95,6 +95,50 @@ class CoordinatorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "different run"):
             sim.step()
 
+    def test_advance_publish_render_decompose_step(self):
+        """``step()`` is ``advance`` + ``publish`` + ``render``, field for field.
+
+        The real-time loop uses the three pieces separately (N batches, one
+        commit, one transaction).  If they did not compose back into ``step()``,
+        a real-time run and a lockstep run would not be comparable frame for
+        frame -- same commit ids, same physics_step, same sim_time_ns.
+        """
+        lockstep = self.make_coordinator(delay=1)
+        lockstep_results = [lockstep.step() for _ in range(4)]
+
+        decoupled = self.make_coordinator(delay=1)
+        commits, observations = [], []
+        for _ in range(4):
+            decoupled.advance()
+            snapshot = decoupled.publish()
+            commits.append(snapshot.commit)
+            observations.append(decoupled.render(snapshot))
+
+        def identity(commit):
+            return (commit.commit_id, commit.sim_tick, commit.sim_time_ns,
+                    commit.physics_step, commit.state_revision)
+
+        self.assertEqual([identity(c) for c in commits],
+                         [identity(r.snapshot.commit) for r in lockstep_results])
+        self.assertEqual(
+            [(o.capture.commit_id, o.capture.ue_frame_id, o.capture.image)
+             for group in observations for o in group],
+            [(o.capture.commit_id, o.capture.ue_frame_id, o.capture.image)
+             for r in lockstep_results for o in r.observations],
+        )
+
+    def test_many_batches_collapse_into_one_commit(self):
+        """A 70-step catch-up is one external frame with 70 internal substeps."""
+        sim = Coordinator(_StubPhysics(), MemoryRenderer())
+        for _ in range(70):
+            sim.advance()
+        snapshot = sim.publish()
+        self.assertEqual(snapshot.commit.sim_tick, 1)
+        self.assertEqual(snapshot.commit.commit_id, 1)
+        self.assertEqual(snapshot.commit.physics_step, 70)
+        self.assertEqual(snapshot.commit.sim_time_ns, 70_000_000)
+        self.assertEqual(len(sim.render(snapshot)), 1)
+
     def test_free_fall_and_replay(self):
         sim = self.make_coordinator()
         results = [sim.step() for _ in range(10)]
@@ -300,6 +344,113 @@ class CoordinatorTests(unittest.TestCase):
         captures = port.submit(_snapshot(1))
         self.assertEqual(captures[0].commit_id, 1)
         self.assertEqual(captures[0].ue_frame_id, 1)
+
+    def test_spear_no_capture_still_runs_the_transaction(self):
+        """``capture_enabled=False`` separates the engine cost from the capture.
+
+        The transaction must still happen -- that is the whole point of the
+        measurement, it is what the engine spends per frame on its own -- but
+        nothing may be requested, read back or parked for pairing.
+        """
+        instance = _FakeInstance()
+        component = _FakeSingleCaptureComponent()
+        applied = []
+        port = SpearRenderPort(
+            instance=instance,
+            capture_component=component,
+            apply_snapshot=lambda snapshot: applied.append(snapshot.commit.commit_id),
+            set_game_paused=lambda paused: None,
+            readback_metadata=_metadata_from_bundle,
+            bind_frame_metadata=component.bind,
+            capture_enabled=False,
+        )
+        for commit_id in (1, 2, 3):
+            self.assertEqual(port.submit(_snapshot(commit_id)), [])
+        self.assertEqual(applied, [1, 2, 3])
+        self.assertEqual(component.reads, 0)
+        self.assertEqual(component.enqueues, 0)
+        # Nothing was read, so nothing may be left waiting for a capture that
+        # will never arrive -- that would grow without bound on a long run.
+        self.assertEqual(port._pending, {})
+
+    def test_spear_reports_per_phase_timing(self):
+        """Every ``submit`` must leave a breakdown, not just a total.
+
+        "Is this frame slow because of the readback or the engine frame?" is the
+        question the run tools could not answer while the only number available
+        was the loop's own wall clock.
+        """
+        instance = _FakeInstance()
+        component = _FakeSingleCaptureComponent()
+        port = SpearRenderPort(
+            instance=instance,
+            capture_component=component,
+            apply_snapshot=lambda snapshot: None,
+            set_game_paused=lambda paused: None,
+            readback_metadata=_metadata_from_bundle,
+            bind_frame_metadata=component.bind,
+        )
+        self.assertEqual(port.last_timing, {})
+        port.submit(_snapshot(1))
+        self.assertEqual(
+            set(port.last_timing),
+            {"begin_ms", "end_ms", "apply_ms", "read_ms", "enqueue_ms"})
+        for value in port.last_timing.values():
+            self.assertGreaterEqual(value, 0.0)
+        self.assertLess(port.last_timing["read_ms"], 1000.0)
+
+    def test_only_single_buffering_binds_frame_metadata(self):
+        """Buffered modes must not *also* bind, or the identity queue shifts.
+
+        ``URmSimSpearReadbackMetadataComponent`` keeps identity in one FIFO:
+        ``bind_frame_metadata`` pushes, ``enqueue_copy_metadata`` pushes, and
+        ``readback_metadata`` pops the oldest.  Buffered modes already push via
+        the enqueue, so binding as well pushes twice per iteration while only one
+        readback pops.  Measured consequence: a ``--buffering triple`` run died
+        on its first frame with ``KeyError: 1``, because the readback that should
+        have been a priming frame came back stamped with commit 1.
+
+        The existing buffered tests could not catch it -- they pass no
+        ``bind_frame_metadata`` at all, while ``run_spear_sim.py`` passes both.
+        """
+        for mode in ("DoubleBuffered", "TripleBuffered"):
+            instance = _FakeInstance()
+            component = _FakeCaptureComponent()
+            binds = []
+            port = SpearRenderPort(
+                instance=instance,
+                capture_component=component,
+                apply_snapshot=lambda snapshot: None,
+                set_game_paused=lambda paused: None,
+                readback_metadata=_metadata_from_bundle,
+                bind_frame_metadata=lambda snapshot: binds.append(
+                    snapshot.commit.commit_id),
+                metadata_enqueue_copy=lambda snapshot: component.enqueue_copy(
+                    None if snapshot is None else snapshot.commit),
+                buffering_mode=mode,
+            )
+            port.prime()
+            for commit_id in (1, 2, 3, 4):
+                port.submit(_snapshot(commit_id))
+            self.assertEqual(binds, [], mode)
+
+    def test_single_buffering_binds_every_frame(self):
+        """The other half of the same contract: single has no enqueue to push."""
+        instance = _FakeInstance()
+        component = _FakeSingleCaptureComponent()
+        binds = []
+        port = SpearRenderPort(
+            instance=instance,
+            capture_component=component,
+            apply_snapshot=lambda snapshot: None,
+            set_game_paused=lambda paused: None,
+            readback_metadata=_metadata_from_bundle,
+            bind_frame_metadata=lambda snapshot: (
+                binds.append(snapshot.commit.commit_id), component.bind(snapshot)),
+        )
+        for commit_id in (1, 2, 3):
+            port.submit(_snapshot(commit_id))
+        self.assertEqual(binds, [1, 2, 3])
 
     def test_spear_rejects_readback_from_another_sensor(self):
         instance = _FakeInstance()
@@ -512,11 +663,19 @@ class _FakeSingleCaptureComponent:
         self._commit = None
         self._ue_frame_id = 0
         self.sensor_id = "default"
+        # Counted so a test can prove ``capture_enabled=False`` really skips the
+        # capture rather than merely discarding its result.
+        self.reads = 0
+        self.enqueues = 0
 
     def bind(self, snapshot):
         self._commit = snapshot.commit
 
+    def enqueue_copy(self, commit=None):
+        self.enqueues += 1
+
     def read_pixels(self):
+        self.reads += 1
         self._ue_frame_id += 1
         return {
             "arrays": {"data": f"image-{self._ue_frame_id}".encode()},

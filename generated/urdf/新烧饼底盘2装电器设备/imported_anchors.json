@@ -1,0 +1,16 @@
+{
+ "schema_version": 1,
+ "robot": "新烧饼底盘2装电器设备",
+ "level": "/Game/creo_stp",
+ "anchors": {
+  "base_link": "base_link_3a1f9",
+  "link_1": "link_1_3a1f9",
+  "link_2": "link_2_3a1f9",
+  "link_3": "link_3_3a1f9",
+  "link_4": "link_4_3a1f9",
+  "armor_link_1": "armor_link_1_3a1f9",
+  "armor_link_2": "armor_link_2_3a1f9",
+  "armor_link_3": "armor_link_3_3a1f9",
+  "armor_link_4": "armor_link_4_3a1f9"
+ }
+}

@@ -65,6 +65,11 @@ hfield 的源网格 `rmuc26_visual.obj`（150k 面）就是真实场地：八角
 
 ## 四、根因
 
+![MuJoCo 的 mesh 碰撞用凸包，不是 mesh 本身](figures/mesh_convex_hull.png)
+
+上图是机制：MuJoCo 对 `mjGEOM_MESH` 的碰撞走的是**凸包**，不是原网格。一个 L 形
+截面的凹口会被"橡皮筋"整个填平，所以一个带洞或带凹的物体在碰撞里变成实心块。
+
 `SM_MERGED_Actor_424` 有 **1,572,696 个源面**，`collision_mode = "CONVEX"`，
 被压成 **1 个凸包，272 个面，凸包体积 749.75 m³**，世界 AABB
 = 26.6 × 13.9 × 2.86 m —— 几乎等于整个场地。它是一块实心板，悬在地面上方。

@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class SceneBindingPlanTests(unittest.TestCase):
     def test_total_assembly_binds_armors_and_camera(self):
-        urdf = ROOT / "assets/总装_urdf/总装.urdf"
+        urdf = ROOT / "assets/26步4/总装.urdf"
         manifest = parse_urdf(urdf)
         plan = expand_plan(manifest, make_override_template(manifest))
         self.assertEqual([item["link"] for item in plan["armor"]], ["armor_link_1", "armor_link_2", "armor_link_3", "armor_link_4"])
@@ -78,7 +78,7 @@ class SceneBindingPlanTests(unittest.TestCase):
         self.assertEqual(plan["robot_visual"]["mode"], "link_hierarchy")
 
     def test_real_manifest_links_keep_manifest_order_and_root_first(self):
-        urdf = ROOT / "assets/总装_urdf/总装.urdf"
+        urdf = ROOT / "assets/26步4/总装.urdf"
         manifest = parse_urdf(urdf)
         plan = expand_plan(manifest, make_override_template(manifest))
 
@@ -104,7 +104,7 @@ class SceneBindingPlanTests(unittest.TestCase):
         self.assertTrue(any("no links matched camera" in item for item in plan["warnings"]))
 
     def test_scene_actor_path_and_camera_mode_are_preserved(self):
-        urdf = ROOT / "assets/总装_urdf/总装.urdf"
+        urdf = ROOT / "assets/26步4/总装.urdf"
         manifest = parse_urdf(urdf)
         config = make_override_template(manifest)
         config["scene_bindings"]["armor"]["link_regex"] = "^armor_link_1$"
@@ -124,7 +124,7 @@ class SceneBindingPlanTests(unittest.TestCase):
         self.assertEqual(plan["robot_visual"]["actor_name"], "body")
 
     def test_aggregate_armor_template_clones_once_per_link(self):
-        urdf = ROOT / "assets/总装_urdf/总装.urdf"
+        urdf = ROOT / "assets/26步4/总装.urdf"
         manifest = parse_urdf(urdf)
         config = make_override_template(manifest)
         config["scene_bindings"]["armor"].update({
@@ -149,7 +149,7 @@ class SceneBindingPlanTests(unittest.TestCase):
         group along.  A deliberate switch-off must stay silent: the binder
         turns any plan warning into a fatal error.
         """
-        manifest = parse_urdf(ROOT / "assets/总装_urdf/总装.urdf")
+        manifest = parse_urdf(ROOT / "assets/26步4/总装.urdf")
         config = make_override_template(manifest)
         config["scene_bindings"]["armor"]["enabled"] = False
         plan = expand_plan(manifest, config)
@@ -161,7 +161,7 @@ class SceneBindingPlanTests(unittest.TestCase):
         self.assertIn("armor_link_1", [entry["name"] for entry in plan["links"]])
 
     def test_null_armor_section_is_disabled(self):
-        manifest = parse_urdf(ROOT / "assets/总装_urdf/总装.urdf")
+        manifest = parse_urdf(ROOT / "assets/26步4/总装.urdf")
         config = make_override_template(manifest)
         config["scene_bindings"]["armor"] = None
         plan = expand_plan(manifest, config)
@@ -170,7 +170,7 @@ class SceneBindingPlanTests(unittest.TestCase):
         self.assertEqual(plan["warnings"], [])
 
     def test_missing_armor_section_keeps_legacy_default(self):
-        manifest = parse_urdf(ROOT / "assets/总装_urdf/总装.urdf")
+        manifest = parse_urdf(ROOT / "assets/26步4/总装.urdf")
         config = make_override_template(manifest)
         del config["scene_bindings"]["armor"]
         plan = expand_plan(manifest, config)
@@ -198,3 +198,122 @@ class SceneBindingPlanTests(unittest.TestCase):
         for link in ("armor_link_1", "armor_link_2", "armor_link_3", "armor_link_4"):
             self.assertEqual(config["links"][link]["visual_source"], "ue_asset")
             self.assertTrue(config["links"][link]["ue_asset"])
+
+
+class ImportedAnchorNameTests(unittest.TestCase):
+    """A renamed anchor has to reach the plan, or the binder looks for a ghost.
+
+    ``tools/import_urdf_visuals.py`` suffixes a link name when another robot in
+    the same level already owns it, and records the map in
+    ``imported_anchors.json`` next to the manifest.  The plan carries it as
+    ``links[].actor_name``; the binder prefers that field and falls back to the
+    link name, so a single-robot level keeps a byte-identical plan.
+    """
+
+    MANIFEST = {
+        "robot": "mini",
+        "source_urdf": "mini.urdf",
+        "links": [{"name": "base_link"}, {"name": "link_1"}],
+        "joints": [
+            {"name": "j1", "type": "continuous", "parent": "base_link",
+             "child": "link_1", "origin": {"xyz": [0, 0, 0], "rpy": [0, 0, 0]}},
+        ],
+    }
+    CONFIG = {"scene_bindings": {"robot": None}}
+
+    def test_no_map_leaves_the_plan_unchanged(self) -> None:
+        plan = expand_plan(self.MANIFEST, self.CONFIG, {})
+        self.assertEqual([entry["name"] for entry in plan["links"]],
+                         ["base_link", "link_1"])
+        for entry in plan["links"]:
+            self.assertNotIn("actor_name", entry)
+
+    def test_a_renamed_link_carries_its_actor_name(self) -> None:
+        plan = expand_plan(self.MANIFEST, self.CONFIG, {"base_link": "base_link_5f3a1"})
+        entries = {entry["name"]: entry for entry in plan["links"]}
+        self.assertEqual(entries["base_link"]["actor_name"], "base_link_5f3a1")
+        self.assertNotIn("actor_name", entries["link_1"])
+
+    def test_an_unchanged_name_is_not_written(self) -> None:
+        # Writing ``actor_name == name`` everywhere would churn every plan the
+        # importer touches; the field means "this one was renamed".
+        plan = expand_plan(self.MANIFEST, self.CONFIG, {"base_link": "base_link"})
+        self.assertNotIn("actor_name", plan["links"][0])
+
+    def test_write_plan_reads_the_file_next_to_the_manifest(self) -> None:
+        from pipeline.scene_binding_plan import write_plan
+
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            (root / "manifest.json").write_text(
+                json.dumps(self.MANIFEST), encoding="utf-8")
+            (root / "ue_overrides.json").write_text(
+                json.dumps(self.CONFIG), encoding="utf-8")
+            (root / "imported_anchors.json").write_text(json.dumps({
+                "schema_version": 1,
+                "robot": "mini",
+                "anchors": {"base_link": "base_link_0011a"},
+            }), encoding="utf-8")
+            plan = write_plan(root / "manifest.json", root / "ue_overrides.json",
+                              root / "plan.json")
+        entries = {entry["name"]: entry for entry in plan["links"]}
+        self.assertEqual(entries["base_link"]["actor_name"], "base_link_0011a")
+
+    def test_write_plan_without_the_file_is_the_old_behaviour(self) -> None:
+        from pipeline.scene_binding_plan import write_plan
+
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            (root / "manifest.json").write_text(
+                json.dumps(self.MANIFEST), encoding="utf-8")
+            (root / "ue_overrides.json").write_text(
+                json.dumps(self.CONFIG), encoding="utf-8")
+            plan = write_plan(root / "manifest.json", root / "ue_overrides.json",
+                              root / "plan.json")
+        for entry in plan["links"]:
+            self.assertNotIn("actor_name", entry)
+
+
+class CameraSwitchOffTests(unittest.TestCase):
+    """``"camera": null`` means "this robot has none", and must not warn.
+
+    The binder treats any plan warning as fatal, so a deliberate switch-off has
+    to be silent -- otherwise a camera-less chassis (新烧饼底盘2装电器设备 has only
+    wheels and armor plates) produces an unloadable plan for no reason.
+    """
+
+    MANIFEST = {
+        "robot": "chassis",
+        "source_urdf": "chassis.urdf",
+        "links": [{"name": "base_link"}, {"name": "link_1"}],
+        "joints": [],
+    }
+    CAMERA = {"link_regex": "^cam.*$", "actor_name": "camera_sensor", "ue_class": "X"}
+
+    def test_a_wanted_but_missing_camera_still_warns(self) -> None:
+        config = {"scene_bindings": {
+            "armor": None, "camera": self.CAMERA,
+            "robot": {"link": "base_link", "mode": "link_hierarchy"},
+        }}
+        plan = expand_plan(self.MANIFEST, config)
+        self.assertIsNone(plan["camera"])
+        self.assertEqual(plan["warnings"],
+                         ["no links matched camera.link_regex; camera and IMU cannot be attached"])
+
+    def test_a_switched_off_camera_does_not_warn(self) -> None:
+        config = {"scene_bindings": {
+            "armor": None, "camera": None,
+            "robot": {"link": "base_link", "mode": "link_hierarchy"},
+        }}
+        plan = expand_plan(self.MANIFEST, config)
+        self.assertIsNone(plan["camera"])
+        self.assertEqual(plan["warnings"], [])
+        self.assertIsNone(plan["imu"]["parent"])
+
+    def test_enabled_false_is_the_same_as_null(self) -> None:
+        config = {"scene_bindings": {
+            "armor": None, "camera": dict(self.CAMERA, enabled=False),
+            "robot": {"link": "base_link", "mode": "link_hierarchy"},
+        }}
+        plan = expand_plan(self.MANIFEST, config)
+        self.assertEqual(plan["warnings"], [])

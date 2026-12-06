@@ -21,6 +21,14 @@ resolves them by the ``MuJoCoBody=`` tag (SPEAR matches stable names by UObject
 name in ``-game``, so an editor label alone is not addressable), then pushes the
 MuJoCo link pose into each one every frame.
 
+Several robots may live in one level, and two of them share most link names.  A
+link name that another robot's anchor already owns is therefore suffixed with a
+five hex digit digest of the robot name (``base_link`` -> ``base_link_5f3a1``);
+the map is written to ``imported_anchors.json`` next to the manifest, and the
+plan generator copies it into ``links[].actor_name`` so the binder addresses the
+actor that actually exists.  Which robot the simulation drives is decided by the
+binding plan the config selects, not by the import order.
+
 A shared StaticMesh per unique STL (not one merged mesh per link) is deliberate:
 the four wheel links reference 128 visuals that come from only 10 files, so
 merging them would bake 16.8 M triangles into the level.  Sharing the 210 unique
@@ -40,6 +48,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from pipeline.anchor_names import ANCHOR_NAME_TAG_PREFIXES, unique_anchor_name  # noqa: E402
 from pipeline.urdf_visual_meshes import origin_matrix, read_stl, write_obj  # noqa: E402
 from pipeline.visual_override import (  # noqa: E402
     SOURCE_PLACEHOLDER,
@@ -78,6 +87,12 @@ def parse_args(argv=None):
                         default=Path(os.environ.get("RMSIM_IMPORT_OBJ_DIR", "/tmp/rmsim_urdf_obj")))
     parser.add_argument("--report", type=Path,
                         default=Path(os.environ.get("RMSIM_IMPORT_REPORT", "/tmp/rmsim_urdf_import.json")))
+    parser.add_argument("--anchors", type=Path,
+                        default=Path(os.environ.get("RMSIM_IMPORT_ANCHORS", "")) if
+                        os.environ.get("RMSIM_IMPORT_ANCHORS") else None,
+                        help="where to record the link -> actor name map.  Default: "
+                             "imported_anchors.json next to the manifest; the plan "
+                             "generator reads it to address renamed anchors")
     parser.add_argument("--skip-links",
                         default=os.environ.get("RMSIM_IMPORT_SKIP_LINKS", DEFAULT_SKIP_LINKS))
     parser.add_argument("--limit-links",
@@ -199,6 +214,42 @@ def quat_to_rotator(unreal, quat):
     raise RuntimeError("this build exposes no Quat -> Rotator conversion")
 
 
+def _taken_anchor_names(subsystem) -> set[str]:
+    """Names already used by anchors of *other* robots in the level.
+
+    Call after this robot's own actors have been destroyed, so anything left is
+    somebody else's.  Both the label and the two anchor-name tags count, because
+    the binder matches on the label first and the tag second -- an actor that
+    only owns one of them can still shadow a new anchor.
+    """
+
+    def label_of(actor):
+        getter = getattr(actor, "get_actor_label", None)
+        if getter is None:
+            return None
+        try:
+            return str(getter())
+        except Exception:  # noqa: BLE001 - a broken actor must not stop the scan
+            return None
+
+    taken: set[str] = set()
+    for actor in subsystem.get_all_level_actors():
+        label = label_of(actor)
+        if label:
+            taken.add(label)
+        try:
+            tags = [str(tag) for tag in actor.tags]
+        except Exception:  # noqa: BLE001
+            continue
+        for tag in tags:
+            for prefix in ANCHOR_NAME_TAG_PREFIXES:
+                if tag.startswith(prefix):
+                    payload = tag[len(prefix):]
+                    if payload:
+                        taken.add(payload)
+    return taken
+
+
 def main(argv=None):
     args = parse_args(argv)
     import unreal
@@ -218,6 +269,9 @@ def main(argv=None):
     overrides = load_overrides(args.overrides)
     override_sources = {name: visual_source(overrides.get(name)) for name in
                         (link["name"] for link in links)}
+    # The plan generator looks for this next to the manifest, so a robot's plan
+    # names the anchors the level actually holds.
+    anchors_path = args.anchors or Path(args.manifest).parent / "imported_anchors.json"
 
     # 1. Convert each unique STL into one OBJ (UE centimetres, Y mirrored).
     args.obj_dir.mkdir(parents=True, exist_ok=True)
@@ -322,6 +376,12 @@ def main(argv=None):
             subsystem.destroy_actor(actor)
             removed += 1
 
+    # Whatever is left and carries an anchor name belongs to *another* robot:
+    # several may share this level, and only the config decides which one is
+    # bound.  The leftovers' names are what a new anchor has to avoid.
+    taken_names = _taken_anchor_names(subsystem)
+    anchor_names: dict[str, str] = {}
+
     link_actors = {}
     placed_visuals = 0
     placement_errors: list[str] = []
@@ -337,9 +397,16 @@ def main(argv=None):
                 wanted is not None and name not in wanted):
             continue
         try:
+            anchor_name = unique_anchor_name(name, robot, taken_names)
+            taken_names.add(anchor_name)
+            anchor_names[name] = anchor_name
             anchor = subsystem.spawn_actor_from_class(unreal.Actor, unreal.Vector(0, 0, 0))
-            anchor.set_actor_label(name)
-            anchor.tags = [f"MuJoCoBody={name}", f"RobotLink={name}", f"RMSimRobot={robot}"]
+            anchor.set_actor_label(anchor_name)
+            # ``MuJoCoBody=`` carries the *addressable* name, which is the link
+            # name unless another robot already owns it.  ``RMSimLink=`` keeps
+            # the URDF link name readable either way.
+            anchor.tags = [f"MuJoCoBody={anchor_name}", f"RobotLink={anchor_name}",
+                           f"RMSimRobot={robot}", f"RMSimLink={name}"]
             joint = joints.get(name)
             if joint is not None:
                 location, quat = ue_transform(joint["origin"]["xyz"], joint["origin"]["rpy"])
@@ -389,6 +456,8 @@ def main(argv=None):
                 "visuals": placed,
                 "has_mesh": placed > 0,
                 "actor_label": anchor.get_actor_label(),
+                "actor_name": anchor_name,
+                "renamed": anchor_name != name,
             })
             continue
 
@@ -399,6 +468,8 @@ def main(argv=None):
                 "visuals": 0,
                 "has_mesh": False,
                 "actor_label": anchor.get_actor_label(),
+                "actor_name": anchor_name,
+                "renamed": anchor_name != name,
             })
             continue
 
@@ -414,7 +485,7 @@ def main(argv=None):
                 placement_errors.append(f"{name}: {type(exc).__name__}: {exc}")
                 placed = 0
             if placed:
-                anchor.tags = [f"MuJoCoBody={name}", f"RobotLink={name}",
+                anchor.tags = [f"MuJoCoBody={anchor_name}", f"RobotLink={anchor_name}",
                                f"RMSimRobot={robot}", f"RMSimLink={name}"]
             placed_visuals += placed
             report_links.append({
@@ -423,6 +494,8 @@ def main(argv=None):
                 "has_mesh": placed > 0,
                 "instanced_groups": len(group_visuals_by_mesh(visuals)),
                 "actor_label": anchor.get_actor_label(),
+                "actor_name": anchor_name,
+                "renamed": anchor_name != name,
             })
             continue
         placed = 0
@@ -455,6 +528,8 @@ def main(argv=None):
             "visuals": placed,
             "has_mesh": placed > 0,
             "actor_label": anchor.get_actor_label(),
+            "actor_name": anchor_name,
+            "renamed": anchor_name != name,
         })
 
     saved_level = False
@@ -462,6 +537,21 @@ def main(argv=None):
         if tasks:
             unreal.EditorLoadingAndSavingUtils.save_dirty_packages(True, True)
         saved_level = unreal.EditorLoadingAndSavingUtils.save_current_level()
+        # The plan generator reads this next to the manifest: the plan has to
+        # address the anchors by the name the level actually holds, which is not
+        # the link name once another robot owns it.  Written only when the level
+        # was saved -- otherwise the map would not contain what it claims.
+        anchors_path.parent.mkdir(parents=True, exist_ok=True)
+        anchors_path.write_text(json.dumps({
+            "schema_version": 1,
+            "robot": robot,
+            "level": args.level,
+            "anchors": anchor_names,
+        }, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        print("RMSIM_ANCHORS " + json.dumps(
+            {"path": str(anchors_path),
+             "renamed": {link: name for link, name in anchor_names.items() if link != name}},
+            ensure_ascii=False), flush=True)
 
     report = {
         "robot": robot,
@@ -471,6 +561,8 @@ def main(argv=None):
         "imported_meshes": len(unique_paths) - len(missing),
         "missing_meshes": missing,
         "removed_previous_actors": removed,
+        "renamed_anchors": {link: name for link, name in anchor_names.items()
+                            if link != name},
         "links": report_links,
         "placed_visuals": placed_visuals,
         "geometry_check": geometry_check,

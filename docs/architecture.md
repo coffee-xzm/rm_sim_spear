@@ -20,6 +20,7 @@
 │     ├─ SPEAR client   : begin/end frame 事务,取图/推位姿              │
 │     ├─ MuJoCo         : 物理真源、URDF 机器人、IMU/接触               │
 │     ├─ 规则层 (sim/)  : rune 规则、弹道、命中判定(纯逻辑,可单测)     │
+│     ├─ 遥控层 (control/): 输入→意图→后端;云台/底盘抽象(见 teleop.md)  │
 │     └─ TimeSource     : 唯一时间真源;固定步长;run/pause/step          │
 └───────────────▲──────────────────────────────────────────────────────┘
                 │ ROS2 / DDS(只通信): /clock /tf Imu JointState 指令
@@ -125,12 +126,37 @@ SPEAR 论文（[`2607.06701v1.pdf`](2607.06701v1.pdf) §3 Programming Model,及 
 |---|---|---|
 | 谁推进仿真时间 | 驱动器按墙钟调度 | 只有显式 `step_frame()` 才动 |
 | UE 游戏世界 | 可不暂停 | 事务之间暂停 |
-| 渲染帧 ↔ 仿真时刻 | 不保证一一对应 | 由 `commit_id` 明确对应,不要求连续 UE 帧 |
+| 渲染帧 ↔ 仿真时刻 | **仍然一一对应**：每个渲染帧冻结成一个提交点,只是提交点之间的物理子步数由墙钟决定,不固定 | 由 `commit_id` 明确对应,不要求连续 UE 帧 |
 | Python 慢了 | 实时模式允许落后或丢帧 | 只延迟下一次提交,不改变轨迹 |
 | 编辑器交互 | 有 | **一样有** |
 | 适用范围 | 观察效果、性能测量 | 数据集、回归和闭环正确性 |
 
 默认只把严格单步作为正确性模式；实时运行是单独的观测/调试模式,不能用于严格回放验收。
+
+#### 4.2.1 实时模式的落地：`tools/run_spear_realtime.py`
+
+命令行与 `tools/run_spear_sim.py` **逐字相同**——同一个 `build_parser()`，同一份 `prepare()` 引导代码，只有循环不同。`tests/test_run_spear_realtime_cli.py` 断言两个 parser 的 `format_help()` 与全部默认值相等，并对"实时工具自己再定义一个 `prepare`"直接判失败，防止它长出第二套方言。
+
+```python
+pacer = RealtimePacer(physics.steps_per_frame * model.opt.timestep)
+while running:
+    steps = advance_to_wall_clock(physics, pacer, control)  # 补到墙钟欠的时间
+    snapshot = coordinator.publish()                        # 冻结成一个提交点
+    observations = coordinator.render(snapshot)             # 一次 UE 事务
+    record(snapshot.commit.sim_time_ns)                     # 时间戳取物理的
+```
+
+三条规则：
+
+1. **1 真实秒 = 1 仿真秒。** 墙钟只决定**要做多少次 `mj_step`**：补到"现在"为止。截止时刻是**绝对**的（以 `pacer.restart()` 为锚点），所以一次调用末尾不足一步的余量不会丢——每次调用各自向下取整会让 5 ms 步长 + 11 ms 帧率跑成 0.91×（`tests/test_realtime.py::test_the_deadline_does_not_lose_a_partial_step_between_calls` 就是钉这条）。这不违反 [D2](decisions.md)：`mj_data.time` 仍是唯一仿真时钟，墙钟只选择**批量大小**，提交点的 `sim_time_ns` 仍然来自 MuJoCo。
+2. **渲染尽力跑，每帧取最新的物理状态。** 物理在渲染**之前**补到"现在"，所以这一帧拿到的是此刻最新的状态。渲染多慢，下一轮就欠多少 `mj_step`：欠的是**时间**不是**精度**——同一串 `mj_step`，只是分批。
+3. **时间戳是物理时间戳。** 回读行、trace 行都带提交点的 `sim_time_ns`，不写"图像写盘的时刻"；另有 `wall_s`/`behind_ms`/`residual_ms` 三列专门用来验 1:1。`behind_ms` 是渲染开始前状态有多旧（≈ 上一帧的渲染耗时，属于"渲染最新的物理"的固有延迟）；`residual_ms` 是**补齐之后**仍然欠的量，即补齐本身花掉的时间。物理远快于实时时它趋于 0；物理只比实时略快或更慢时，补齐本身要花时间，`residual_ms` 收敛到"补齐耗时"这个永久欠账，`sim_per_wall` 随之掉下去——那时是物理吞吐不足，不是循环的错。
+
+**实测**（2026-10-11，`xvfb-run`，512×512，单缓冲，`--drive-wheels 0`，30 帧）：`sim_per_wall` = **0.998**，物理 3272 步共 **182 ms**（约 18× 实时），30 次 UE 事务共 **3198 ms**（约 107 ms/帧，即只有 9.3 fps），`residual_ms` 中位数 5.9 ms、最大 15.1 ms。**渲染比实时慢，仿真照样 1:1**——这正是把物理与渲染解耦的价值：引擎帧率决定的是观测密度，不是仿真时长。
+
+**它不是"让物理自由跑的线程"。** 物理**不在** UE 事务期间推进，也不需要：`publish()` 是在渲染前刚补完的那一刻冻结的，下一轮取样时补到的仍是当时的墙钟。加一个物理线程只会给 `mj_data` 引入与 MuJoCo viewer 拖拽的竞争，而渲染出来的序列完全一样（渲染本身比实时慢，物理永远追得上）。
+
+**验收**：`{"event":"realtime_pacing_summary"}` 的 `sim_per_wall` ≈ 1.0——它是在最后一次补齐**之后**、最后一次渲染**之前**取的，所以不含最后一帧自身的耗时。若 < 0.99 会额外打出 `{"event":"realtime_behind"}`，说明是 `mj_step` 本身跟不上真实时间，调渲染参数没有用。
 
 ### 4.3 驱动器骨架
 
@@ -260,7 +286,7 @@ ROS2 运行在独立 adapter 进程（当前为系统 Humble 的 `rclpy` 实现�
 | 缝 | 形态 | 何时用 |
 |---|---|---|
 | 外部时钟 | `TimeSource` 支持 `External` 权威(外部调 `advance`) | HIL / 重放 / 未来 Isaac |
-| 控制后端 | 注册表 dispatch(禁止 if-else 链) | 换机器人/换控制器 |
+| 控制后端 | `control/backend.py` 的 `ControlBackend` 协议(理想/Renode/真实 CAN) | 换机器人/换控制器 |
 | 传感器 | 注入式真值 + 按名索引 | 加 IMU/里程计/相机 |
 | 实体 | 按名索引,多实例 | 多机器人 |
 | 场景 | 数据驱动描述 | 换场地 |

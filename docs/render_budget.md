@@ -534,6 +534,81 @@ PYTHONPATH=. /home/coffee/miniconda3/envs/spear-env/bin/python tmp/perf/mujoco_r
 - 图像延后 3 帧意味着 trace 行与 PNG 的配对需要经过 `_BUFFERED_LAG`；strict 语义下应当把 `commit_id` 写进图像元数据，standalone `-game` 目前没有 metadata 组件（[`spear_metadata.md`](spear_metadata.md)）。
 - 剩余的 **~10.5 ms/帧引擎地板**尚未继续拆（候选：关卡 1732 个 StaticMeshActor 的每帧成本、512² 主视口渲染、SPEAR 事务本身）。分辨它需要一个更轻的关卡或关闭主视口的对照。
 
+### 13.11 这些杠杆此前只在 `run_physics_sim.py` 里（2026-10-11 同步到 `run_spear_sim.py`）
+
+本节所有实测都是在 `tools/run_physics_sim.py` 上做的，而**交互入口 `tools/run_spear_sim.py`
+一个杠杆都没有**：`buffering_mode="SingleBuffered"` 是硬编码的，没有 `--buffering`、
+`--save-images`、`--no-readback`、`--no-capture`、`--pose-every`、`--sync-pose`、
+`--print-engine-frame-time`、`--console-command`，也**不打印任何每帧计时**。旗标总数
+76 vs 27。所以本节的速度结论从来没有应用到交互入口上，在那儿也没法测。
+
+不过 priming 不是问题：`Coordinator.__init__` 自己就调 `reset()`，而 `reset()` 末尾会
+调 `renderer.prime()`，所以缓冲管线在构造时就填好了。（曾经在 `run_spear_sim.py` 里
+显式又调一次 `coordinator.reset()` 来"补上 priming"——那是错的，第二次 reset 会因为
+端口已 primed 且没有 `capture_reset` 而直接抛错，实测把整次运行打断了。）
+
+原因是两个入口的事务形态不同，不是单纯漏了搬运：
+
+| | `run_physics_sim.py` | `run_spear_sim.py` |
+|---|---|---|
+| 事务 | 自己手写 `_capture_transaction` | 复用 `rm_sim_spear/render.py` 的 `SpearRenderPort` |
+| `end_frame` | `single_step=True` | 不带 `single_step` |
+| 为什么 | 批量采集，可以钉住游戏线程 | 交互入口：`single_step=True` 会把编辑器整个冻在两帧之间（见 `SpearRenderPort.prime()` 的注释、`architecture.md` §4.1） |
+
+`single_step` 这个差别对帧时间的影响**没有实测**，所以同步过去的是**杠杆**，不是结论。
+杠杆的实现放在库里（`SpearRenderPort` 新增 `capture_enabled` 与 `last_timing`），不是在
+`run_spear_sim.py` 里复制一份事务——那份复制迟早会和库漂移。
+
+因此：**§13.3 ~ §13.7 的数字不能直接搬到 `run_spear_sim.py` 上引用**，先在那边用
+`--frames 60` 重跑一遍。用法：
+
+```bash
+# 一次 A/B，只改回读管线
+python tools/run_spear_sim.py --user-config tools/spear_user_config.yaml \
+  --no-mujoco-viewer --frames 60 --save-images none --buffering single
+python tools/run_spear_sim.py --user-config tools/spear_user_config.yaml \
+  --no-mujoco-viewer --frames 60 --save-images none --buffering triple
+```
+
+两次都会打印一行 `{"event": "frame_timing", ...}`（`frame_ms_median` / `fps_median`），
+每帧的 `trace.csv` 里有 `frame_ms / physics_ms / viewer_ms / begin_ms / end_ms /
+apply_ms / read_ms / enqueue_ms` 的拆分。**默认值仍是旧的单缓冲**，所以这次同步本身
+没有改变任何既有命令行的行为。
+
+`run_spear_sim.py` 里 `frame_ms` 与 `begin_ms + end_ms` 的关系：前者是循环墙钟
+（物理步进 + 事务 + `sync_viewer` + `read_poses`），后者只覆盖
+`SpearRenderPort.submit()` 里的一个 UE 事务。两者之差就是**不在事务里的那部分**，
+`--mujoco-viewer` 开着时它主要是 `sync_viewer()`——换到 `--arena-scene` 之后那个窗口
+要渲染插件那份的 119 万个视觉三角形，所以这条差值现在值得单独看。
+
+**交互入口的第一组实测**（2026-10-11，`--no-mujoco-viewer --frames 60
+--buffering triple --save-images none --steps-per-frame 5`，512×512，默认关卡/视角，
+取第 11 帧起的 50 帧中位数）：
+
+| 段 | 中位 ms |
+|---|---|
+| `frame_ms`（循环墙钟） | **70.9** |
+| ├ `begin_ms` | 34.7 |
+| └ `end_ms` | 36.0 |
+| `apply_ms`（13 个 link 位姿） | 2.4 |
+| **`read_ms`（回读）** | **0.78** |
+| `enqueue_ms` | 0.21 |
+| 不在 UE 事务内的部分 | 0.5 |
+
+> **这组数不能和本节的 11-22 ms 并列比较。** 本节其余实测全部是 `env DISPLAY=:1`
+> （真实 GPU 显示），而上面这组是 `xvfb-run`（虚拟 X 服务器）。显示路径不同，帧时间
+> 不可通约——把它并排放会读成"引擎从 20 ms 退化到 70 ms"，那是错的。
+> 要在交互入口上得到可比数字，必须 `DISPLAY=:1` 重跑（也正好能在那里量
+> `--mujoco-viewer`，无头下量不了）。
+
+不过**组成**是可信的，因为它只依赖同一进程内的相对时间：
+
+1. **triple 把 GPU 停顿拿掉了**：`read_ms` 只有 0.78 ms，我们自己的活儿一共约 3.4 ms。
+   物理本身（`--steps-per-frame 5`）也在噪声里。所以"物理受渲染限制"这句在结构上成立
+   （`coordinator.step` 就是物理 → 事务 → 回读串行），但**物理不是成本**。
+2. **`begin_ms + end_ms`（70.7）几乎吃掉整个 `frame_ms`（70.9）**，而其中我们自己的
+   调用只占 3.4 ms。所以这里的主导项是引擎帧周期本身。
+
 ## 14. 引擎帧边界：`io_context.run()` 到底在哪一刻执行（读 SPEAR/UE 源码）
 
 > 触发：用户看 SPEAR 论文 Figure 5 后问"为什么 `io_context.run` 在下一个 `beginFrame` 执行，物理计算不应该在渲染之前吗"。

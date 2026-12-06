@@ -809,11 +809,19 @@ def _bind_link_hierarchy_robot_visual(
     anchors: dict[str, Any] = {}
     for entry in links:
         link_name = entry["name"]
-        actor_tag = tag_template.format(link=link_name) if tag_template else None
-        anchor = _find_or_spawn_anchor(game, link_name, actor_tag=actor_tag)
+        # Two robots may share the level, and the importer renames an anchor
+        # whose link name somebody else already owns (``base_link`` ->
+        # ``base_link_5f3a1``).  ``actor_name`` is that name, already carried by
+        # both the label and the ``MuJoCoBody=`` tag; ``{link}`` in the template
+        # therefore means the *actor* name, not the URDF link name.  Without the
+        # field the two are equal, which is every single-robot level.
+        actor_name = entry.get("actor_name") or link_name
+        actor_tag = tag_template.format(link=actor_name) if tag_template else None
+        anchor = _find_or_spawn_anchor(game, actor_name, actor_tag=actor_tag)
         # Imported actors usually arrive with static mobility; the pose loop
         # moves each anchor every frame and UE refuses to move static roots.
         _make_actor_tree_movable(game, anchor)
+        # Keyed by *link* name: the pose loop is driven by MuJoCo body names.
         anchors[link_name] = anchor
     mesh_counts = {
         name: _count_actor_tree_mesh_components(game, anchor)
@@ -966,15 +974,33 @@ def make_scene_pose_synchronizer(
     link_actors: dict[str, Any],
     spear_math: Any,
     *,
+    plan: dict[str, Any],
     strict: bool = False,
     world_offset_cm: tuple[float, float, float] = (0.0, 0.0, 0.0),
     order: Any = None,
     use_send_async: bool = True,
 ) -> PoseSynchronizer:
-    """Create the runtime MuJoCo-to-SPEAR link pose synchronizer."""
+    """Create the runtime MuJoCo-to-SPEAR link pose synchronizer.
+
+    ``plan`` is **required**, and not because this function reads anything else
+    out of it: the plan is the only description of the link tree, and
+    :func:`link_application_order` is the only thing that can turn it into a
+    parent-before-child order.  The version of this function that defaulted it
+    fell back to ``sorted(link_actors)``, which is wrong for every link whose
+    name sorts before its parent's -- on the real robot that is ``armor_link_*``
+    (before ``base_link``) and ``cam_link_8`` (before ``link_5``/``link_6``/
+    ``link_7``).
+
+    The failure is *speed-dependent*, which is why it survived: a child posed
+    before its parent is dragged by the parent's same-frame move, so the error is
+    one frame's parent displacement.  At the lockstep cadence (2 ms of simulated
+    time per UE frame, ``tools/run_spear_sim.py``) that is under a millimetre and
+    invisible; in a real-time run it is ~100 ms of travel and looks like the
+    armor plates having come loose (``tools/run_spear_realtime.py``).
+    """
 
     if order is None:
-        order = link_application_order({"links": []}, link_actors)
+        order = link_application_order(plan, link_actors)
     return PoseSynchronizer(
         link_actors,
         make_spear_actor_applier(spear_math, use_send_async=use_send_async),

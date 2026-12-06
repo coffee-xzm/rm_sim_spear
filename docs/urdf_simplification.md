@@ -270,7 +270,7 @@ STL 开始做的，这一层用不上——但下次重导时要用上。
    （`floor <-> link_6 dist = −0.243 mm`）——955 个 CAD 零件的凸包拼起来根本不是一台机器人
 2. 为什么 `mujoco.urdf` 有 1904 个 mesh geom —— 952 visual + 952 collision，后者是前者的机械副本
 
-## 7. 导出端 v2 复核（2026-10-10 晚，`assets/总装_urdf/总装.urdf`）
+## 7. 导出端 v2 复核（2026-10-10 晚，`assets/26步4/总装.urdf`）
 
 用户在导出端换了一版：**每个零件给一个 `<collision><box>`**。复核结论：方向完全对，
 但**这套 box 不能整体当碰撞集**。
@@ -500,12 +500,12 @@ URDF 里确实有，MuJoCo 也确实吃进去了（`jnt_limited = 1`）：
 1. ~~**`meshes/` 里有 251 个 STL，但 URDF 只引用 210 个** → 41 个是上一版导出的残留~~
    → **2026-10-10 已清掉**：删了 41 个 `.stl` + 41 个 `.stl.stamp`，剩 210 + 210，
    与 URDF 引用集合**逐名相等**（`comm` 两个方向都是空）。删除前对每个目标做了
-   `realpath` 前缀校验，确认都在 `assets/总装_urdf/meshes/` 里面。
+   `realpath` 前缀校验，确认都在 `assets/26步4/meshes/` 里面。
    复核判据（清掉前）：
    ```bash
-   ls assets/总装_urdf/meshes/*.stl | wc -l                                   # 251
-   grep -o 'filename="meshes/[^"]*"' assets/总装_urdf/总装.urdf | sort -u | wc -l  # 210
-   grep -o 'filename="meshes/[^"]*"' assets/总装_urdf/总装.urdf | wc -l            # 1910 = 955 visual + 955 collision
+   ls assets/26步4/meshes/*.stl | wc -l                                   # 251
+   grep -o 'filename="meshes/[^"]*"' assets/26步4/总装.urdf | sort -u | wc -l  # 210
+   grep -o 'filename="meshes/[^"]*"' assets/26步4/总装.urdf | wc -l            # 1910 = 955 visual + 955 collision
    ```
 2. ~~`generated/urdf/总装/` 下的 `manifest.json` / `mujoco.urdf` / `scene_binding_plan.json`
    还是从旧 URDF 生成的~~ → **2026-10-10 已重新生成**，实测结果：

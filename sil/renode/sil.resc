@@ -1,0 +1,19 @@
+:name: sil-stm32f4-can
+:description: STM32F4 CAN demo under Renode, lockstep with the M3508 plant
+
+$bin ?= @sil/firmware/build/sil.elf
+$port ?= 3600
+$quantum ?= "0.0001"
+
+using sysbus
+mach create "sil"
+emulation SetGlobalQuantum $quantum
+machine LoadPlatformDescription @sil/renode/stm32f4-sil.repl
+sysbus LoadELF $bin
+
+# Human-readable firmware log.  Headless Renode has no analyzer window.
+usart2 CreateFileBackend @./sil/out/usart2.txt true
+
+# CAN and lockstep: monitor-level IronPython, TCP on $port.
+include @sil/renode/hil_hook.py
+sil_hook_start $port

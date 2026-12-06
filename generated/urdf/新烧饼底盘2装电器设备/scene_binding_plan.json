@@ -2,32 +2,161 @@
   "schema_version": 1,
   "robot": "新烧饼底盘2装电器设备",
   "manifest": "/home/coffee/rm_sim_spear/assets/新烧饼底盘2装电器设备_urdf/新烧饼底盘2装电器设备.urdf",
-  "armor": [
+  "robot_visual": {
+    "link": "base_link",
+    "actor_name": null,
+    "actor_path": null,
+    "reset_relative_transform": false,
+    "mode": "link_hierarchy",
+    "link_actor_tag": "MuJoCoBody={link}"
+  },
+  "links": [
     {
-      "link": "armor_link_1",
-      "actor_name": "armor_1",
-      "material_slot": 0,
-      "material_asset": null
+      "name": "base_link",
+      "parent": null,
+      "joint": null,
+      "origin_ue_cm": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "origin_rpy_rad": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "actor_name": "base_link_3a1f9"
     },
     {
-      "link": "armor_link_2",
-      "actor_name": "armor_2",
-      "material_slot": 0,
-      "material_asset": null
+      "name": "link_1",
+      "parent": "base_link",
+      "joint": "link_1_joint",
+      "origin_ue_cm": [
+        16.90414233079729,
+        -8.889320668028713,
+        14.893050491115698
+      ],
+      "origin_rpy_rad": [
+        1.5707963267948921,
+        1.1780972450961742,
+        2.3561944901923515
+      ],
+      "actor_name": "link_1_3a1f9"
     },
     {
-      "link": "armor_link_3",
-      "actor_name": "armor_3",
-      "material_slot": 0,
-      "material_asset": null
+      "name": "link_2",
+      "parent": "base_link",
+      "joint": "link_2_joint",
+      "origin_ue_cm": [
+        16.90188173167016,
+        17.91412901948853,
+        14.893050491115787
+      ],
+      "origin_rpy_rad": [
+        1.5707963267948921,
+        -1.1780972450961702,
+        0.7853981633974736
+      ],
+      "actor_name": "link_2_3a1f9"
     },
     {
-      "link": "armor_link_4",
-      "actor_name": "armor_4",
-      "material_slot": 0,
-      "material_asset": null
+      "name": "link_3",
+      "parent": "base_link",
+      "joint": "link_3_joint",
+      "origin_ue_cm": [
+        -9.899694794273262,
+        17.91374158194007,
+        14.893050491115714
+      ],
+      "origin_rpy_rad": [
+        -1.5707963267948952,
+        1.1780972450961695,
+        2.356194490192367
+      ],
+      "actor_name": "link_3_3a1f9"
+    },
+    {
+      "name": "link_4",
+      "parent": "base_link",
+      "joint": "link_4_joint",
+      "origin_ue_cm": [
+        -9.901180009047339,
+        -8.889708614829367,
+        14.893050491115439
+      ],
+      "origin_rpy_rad": [
+        -1.5707963267948917,
+        1.1780972450961702,
+        0.785398163397467
+      ],
+      "actor_name": "link_4_3a1f9"
+    },
+    {
+      "name": "armor_link_1",
+      "parent": "base_link",
+      "joint": "link_5_joint",
+      "origin_ue_cm": [
+        3.5012871044079588,
+        -17.156539103479275,
+        22.64190269210041
+      ],
+      "origin_rpy_rad": [
+        -1.2886368858143298e-13,
+        1.308996938994822,
+        1.5707963267943434
+      ],
+      "actor_name": "armor_link_1_3a1f9"
+    },
+    {
+      "name": "armor_link_2",
+      "parent": "base_link",
+      "joint": "link_6_joint",
+      "origin_ue_cm": [
+        25.1691001671201,
+        4.511273793101835,
+        27.39190269208344
+      ],
+      "origin_rpy_rad": [
+        -1.2707122964821663e-13,
+        1.308996938994822,
+        -5.528735028921122e-13
+      ],
+      "actor_name": "armor_link_2_3a1f9"
+    },
+    {
+      "name": "armor_link_3",
+      "parent": "base_link",
+      "joint": "link_7_joint",
+      "origin_ue_cm": [
+        3.5012872705387,
+        26.17871624116026,
+        22.64190269210043
+      ],
+      "origin_rpy_rad": [
+        -1.2727492122231048e-13,
+        1.3089969389948233,
+        -1.5707963267954488
+      ],
+      "actor_name": "armor_link_3_3a1f9"
+    },
+    {
+      "name": "armor_link_4",
+      "parent": "base_link",
+      "joint": "link_8_joint",
+      "origin_ue_cm": [
+        -18.166525792173353,
+        4.511273959232792,
+        27.391902692100288
+      ],
+      "origin_rpy_rad": [
+        -1.393896176268702e-13,
+        1.3089969389948224,
+        3.1415926535892327
+      ],
+      "actor_name": "armor_link_4_3a1f9"
     }
   ],
+  "armor": [],
   "camera": null,
   "imu": {
     "parent": null,
@@ -43,7 +172,5 @@
       0.0
     ]
   },
-  "warnings": [
-    "no links matched camera.link_regex; camera and IMU cannot be attached"
-  ]
+  "warnings": []
 }

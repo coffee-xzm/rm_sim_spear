@@ -47,6 +47,7 @@
 **落地**
 
 - 一个 `TimeSource`:`sim_tick`、`sim_time_ns`、`step`、`advance(n)`、`paused`。**谁都不许用系统时间作为仿真时间。**
+  - 唯一的例外形态是**实时模式**（[`architecture.md`](architecture.md) §4.2.1，`tools/run_spear_realtime.py`），而它并不例外：墙钟只用来决定"这一步轮到要做多少次 `mj_step`"（补到"现在"为止），`mj_data.time` 仍然是唯一仿真时钟，提交点的 `sim_time_ns` 仍然来自 MuJoCo。墙钟在这里是**批大小**，不是时间。因此实时跑出来的轨迹与锁步逐位一致，只是提交点的疏密由墙钟决定。
 - 每个传感器包引用一个 `FrameCommit`;不要求事务发生在连续 UE 帧,但禁止跨提交点拼接数据。
 - ROS2 侧发 `/clock`,消费者用 `use_sim_time:=true`。
 - 严格模式启动 UE 游戏世界为 paused 状态,事务内临时解暂停、应用快照、推进目标游戏帧、再暂停;事务用普通 `end_frame()` 收尾。**不用 `end_frame(single_step=True)`**——它把游戏线程阻塞在帧首(早于 Slate 输入与 `GEngine->Tick()`),编辑器会整个窗口冻结,理由与源码位置见 [`architecture.md`](architecture.md) §4.1。UE 应用和编辑器因此保持可交互,但交互不产生新的仿真提交点。
@@ -218,6 +219,190 @@ while running:
 
 ---
 
+## D11 — 下位机在环：Renode 跑未修改的 STM32 ELF，产物放 `sil/`
+
+**结论**：sim2real 的边界定在 **bxCAN 帧 + 1 kHz SysTick + 裁判系统串口帧**；固件核心原样跑，仿真器扮演电机、IMU、裁判和场地。产物统一放 [`sil/`](../sil/README.md)，不进入 `rm_sim_spear/` 的 MuJoCo/SPEAR 主链路。
+
+**落地**
+
+- Renode 1.16.1（portable，`tmp/renode/` 或系统安装）执行真实 Cortex-M4 ELF；
+  平台描述 [`sil/renode/stm32f4-sil.repl`](../sil/renode/stm32f4-sil.repl) 是上游
+  `platforms/cpus/stm32f4.repl` 的子集，版本固定、删掉联网的 `ApplySVD`。
+- [`sil/renode/hil_hook.py`](../sil/renode/hil_hook.py) 在 monitor 级 IronPython 里
+  做 CAN ↔ 13 字节 TCP 记录；`Emulation.RunFor(dt)` 让固件、外设模型和 plant 按同一个
+  虚拟 1 ms 前进。**不引入 `#ifdef SIM`；hook 只转译和记录，不夹限、不超时、不帮忙停车。**
+- [`sil/plant/`](../sil/plant) 当前是 M3508 一阶电流→转矩→转速模型（参数未标定）；
+  MuJoCo 接管车体后只替换 plant，CAN 帧语义不变。
+- 入口：[`sil/tools/run_sil.sh`](../sil/tools/run_sil.sh)；固件模板
+  [`sil/firmware/`](../sil/firmware)（当前是 1 kHz CAN demo，真实固件替换 `src/` 后
+  同一链路不变）。
+
+**为什么不用源码移植 SIL**：用户固件尚未确认能干净拆成 `core/port`；Renode 直接跑 ELF，
+保留启动、中断、看门狗、CAN 滤波器这些寄存器语义。代价是外设模型只能功能级验证，时序
+只有实板算数（见下）。
+
+**验收（2026-10-21 实测）**
+
+- `sil/tools/run_sil.sh --duration-ms 1000`：1000 步，`sim_us = 1,000,000`，
+  固件 `tx=1000`、`rx=3999`，plant `rx_frames=1000`。
+- 同一命令序列跑两次，`plant.csv` 用 `cmp` 逐字节相同。
+- 已知坑：4 帧 C620 反馈在同一个 1 ms 前一次性注入会撑爆模拟 bxCAN FIFO0（深度 3），
+  现在改为 4 个 250 µs 子步各注入一帧；固件仍是 1 kHz 控制。
+
+**回退**：删除 `sil/` 不影响 MuJoCo/SPEAR 主链路；HIL 阶段把 hook 换成 Renode
+SocketCAN bridge（`vcan0` 或 CANable），plant 与验收不变。最坏延迟和抖动只有实板算数，
+Renode 结果不能当 HIL 数据。
+
+---
+
+## D12 — 遥控层与后端解耦：操作手意图 / 控制解算 / 执行后端三层
+
+**结论**：操作手输入、控制解算（限幅、符号、自瞄、射速）和执行后端（理想运动学 / Renode
+固件）分成三层，之间只传 `RawInput` → `ControlOutput` 两个不可变 dataclass。云台与底盘的
+"是什么"写进 `RobotProfile`，不写进代码。落地在 `rm_sim_spear/control/`，入口
+[`tools/run_teleop.py`](../tools/run_teleop.py)，细节见 [`teleop.md`](teleop.md)。
+
+**理由**
+
+- 现在的要求是"先接理想的直接控制，之后可以选 Renode"。如果输入处理和执行写在一起，
+  换后端就要重写输入；`sil/` 已经证明 CAN 帧语义可以独立于 plant 变化。
+- 云台在当前 URDF 里**做不出 yaw**：链是一级 pitch（`link_5`）→ **yaw（`link_6`，导出成了
+  fixed）** → 二级 pitch（`link_7`）；两个 revolute 都是 pitch，共线是设计（`q7 = -q5`
+  保持炮管方向）。恢复 yaw 关节只需要在 `link_6` 上加一个 hinge
+  （`PhysicsOptions(gimbal=GimbalMechanism())`），再把两个 pitch 的范围改到工作行程；
+  之后理想后端直接写三个关节角，将来 Renode 后端也能直接驱动同一组关节。
+- 世界朝向与车体角度必须分开存：`C` 小陀螺时底盘在转，操作手的瞄准是世界的。
+  混成车体角度的表现是"自旋时镜头跟着转"，这是这类实现最常见的错。
+
+**落地**
+
+| 层 | 文件 | 契约 |
+|---|---|---|
+| 输入 | `control/inputs.py`, `control/bindings.py` | `poll(dt) -> RawInput` |
+| 解算 | `control/session.py` + `chassis/gimbal/weapon/autoaim` | `update(RawInput, RobotState) -> ControlOutput` |
+| 后端 | `control/backend.py` | `initial_state/read_state/apply/close`（当前 `IdealJointBackend` 直写 q5/q6/q7） |
+
+**验收**
+
+- 离线套件：`tests/test_control_{inputs,chassis,gimbal,session}.py`；无显示、无 UE。
+- 脚本化 demo：`tools/run_teleop.py --headless --script tests/data/teleop_demo.json`
+  逐 tick 断言 `W/D/C/Q/鼠标/RMB/LMB` 的效果，落 `teleop_trace.csv` + 两张预览图。
+- 云台零指令与导出姿态逐位一致；yaw=+90° 时相机光轴指向世界 `+X`（单测钉住）。
+
+**回退**：`rm_sim_spear/control/` 与 `tools/run_teleop.py` 都是新增文件，删掉不影响现有
+`run_physics_sim.py` / `run_spear_sim.py`；`PhysicsOptions.gimbal` 默认 `None`，
+不传时模型与之前完全一致（`nq=6`、无 yaw 关节）。唯一触及既有链路的是关节阻尼修复
+（见 `teleop.md` §6.2），它必须保留（原行为是阻尼被放大 13 倍）。
+
+---
+
+## D13 — SPEAR/UE 冻结为可选渲染后端，主线转 SIL/分析
+
+**结论**：UE/SPEAR **不再作为比赛主线**，冻结功能开发，保留为**可选渲染后端**（只在“必须用 UE 资产/光照出图”的实验里启用）。主线 = **真代码在环**（电控/导航/雷达/视觉 L2a）+ **测量/回放/分析**。判定：核心包不依赖 `spear`；`run_physics_sim.py` 只在明确的图像实验里用。
+
+**理由**
+
+- Arena-1 已覆盖机制/规则/策略沙盘（见 [`arena1_comparison.md`](arena1_comparison.md) 与 D15）；高 ROI 用例（SIL、估计器分析、雷达/导航）都不需要 UE。
+- UE 唯一独占的是**照片级图像**与**人在环可视化**，而这两个恰好是 ROI 最低、债最重的用例（8 GiB、1.8 GB 内容、UE 5.8 钉死、cook/pak、cvar 考古）。
+- 核心包本来就没有 `import spear`：`rm_sim_spear/` 内 0 处，只有 4 个工具脚本 import；`SpearRenderPort` 是鸭子类型。**解耦成本集中在入口脚本，不在核心。**
+
+**落地**
+
+- 冻结：不再新增 cvar/内容/UE 功能；`render_budget.md`/`rendering.md` 归档为参考，不作为日常入口。
+- `rm_sim_spear/backends/spear/` 收纳 `SpearRenderPort`、`spear_metadata`、`spear_scene_binding`、`skeletal_robot`、`view_pose`；核心只保留 `RenderPort` / `MemoryRenderer`。
+- `tools/run_physics_sim.py` 改为 `--backend headless|spear`，默认 headless；UE 相关代码惰性 import。
+- 加 **import guard** 测试：`import rm_sim_spear` 不得把 `spear` 带进 `sys.modules`；CI 在无 spear/UE 环境跑核心套件。
+- 文档：`agents.user.md` 只留“可选后端”的运行说明；细节留在归档文档。
+
+**验收**
+
+- 无 spear 环境 `python -c "import rm_sim_spear"` 通过；核心单测全绿；CI 无 UE 也能跑。
+- `run_physics_sim.py --backend headless` 能跑通一个场景（无图）。
+- 连续 3 个月无新增 UE 功能提交（除非触发解冻）。
+
+**回退 / 解冻触发**
+
+- 触发：① 某个视觉/时序 bug 只能在图像回路复现；② 明确的演示/答辩/赞助需求；③ L2b 方案获批且有预算。
+- 解冻：恢复 `backends/spear`，不改核心契约；成本低，不丢数据。
+
+---
+
+## D14 — 渲染与物理分离：Godot 只做渲染，MuJoCo 做物理权威
+
+**结论**：**Godot 4.x 只做渲染/可视化后端；MuJoCo 是需要物理时的唯一真源。** Godot 物理不用于机器人动力学；同一时刻只允许一个物理权威。没有物理需求的场景（导航/视觉/决策原型）用运动学 plant，不必引入 MuJoCo。
+
+**理由**
+
+- Godot 轻、MIT、物理相机、glTF、文本场景，适合 8 GiB 与批量渲染；短板是 GI/阴影/原生 AOV。
+- MuJoCo 的接触/摩擦/执行器/IMU/URDF 是机器人级；Godot 物理是游戏物理，轮足/坡道/打滑会非常难调。
+- 两套物理同时推进会产生“两个世界”，违反 D2 与红线 3。
+
+**落地**
+
+- `RenderBackend` 契约：`load_scene` / `apply_snapshot` / `render` / `read` / `close`；核心仍只认 `FrameCommit`/`Snapshot`/`Capture`。
+- Godot 通过 WebSocket/TCP 只接收**位姿 + 事件**并渲染；**不写世界状态、不拥有规则、不做碰撞判定**。
+- MuJoCo 固定步推进；Godot 按帧插值；时间戳全部来自 sim clock。
+- 无 MuJoCo 时：运动学 plant + 传感器模型；Godot 可选；headless 必须能跑。
+- 场景/相机参数单一来源（`lens.py`/场景 YAML）；Godot 不复制一份。
+
+**验收**
+
+- 同一场景在 headless 与 Godot 下的 truth trace 一致（Godot 只影响画面）。
+- 关掉 Godot 不影响仿真结果；CI 不依赖 Godot。
+- 代码中不存在两套物理同时 `step` 的路径。
+
+**回退**：Godot 不可用时 headless 仍可跑；若某个问题必须用 Godot 物理，开**独立模式**，不与 MuJoCo 混用，并在文档里标明“非工程真值”。
+
+---
+
+## D15 — Arena-1 只消费、不 fork
+
+**结论**：Arena-1 作为**外部世界/对手/裁判/评估源**：固定版本、只读消费、不 fork、不 vendor。它缺的规则（雷达/飞镖/自适应装甲）优先**上游贡献**或薄外挂，不为它重写物理/传感器。
+
+**理由**
+
+- 它已覆盖 2027 规则/地图/对手/控制度/经济/回放，是宏观评估的好基座；但明确没有传感器、真代码、雷达，且 10 Hz/200 ms 不是训练环境。
+- fork 成本高：`rulebook.rs` 115 KB、`season2027.rs` 107 KB、`physics.rs` 105 KB；非商业许可；产品级维护面。
+
+**落地**
+
+- 固定 commit + `rules.json` 哈希；headless/replay 解析成轨迹/事件/对手池；宏观评估用它。
+- 需要雷达等规则时：先评估上游贡献；否则在**本地薄层**实现 P/易伤/通信，不改其引擎。
+- 不把 Arena-1 与本地 SIL 混成一个仓库；不复制其源码。
+
+**验收**
+
+- 我们的流水线能消费 Arena-1 输出而不依赖其源码；版本/哈希可追溯；升级可复现。
+- 仓库内无 Rust fork；若需规则扩展，先有上游 PR 或本地薄层的明确边界。
+
+**回退**：若缺失机制阻塞评估，先上游贡献；不行再做外挂；最后才考虑 fork（需重新评估许可与维护）。
+
+---
+
+## D16 — 分析优先：测量级 GT + PnP/EKF 三路对比
+
+**结论**：保留“精确分析”的原始动机，但工具是**测量/回放/蒙特卡洛**，不是重仿真。PnP/EKF 做三路对比：① PnP + 固定 R；② PnP + 实测协方差 + 鲁棒门控；③ 紧耦合。指标：NEES、ATE、位姿/重投影误差；数据来自真机台架 + 日志。
+
+**理由**
+
+- PnP 的“噪声大”来自几何条件、像素噪声、模型误差、时间同步、运动模糊；重仿真的噪声模型正是待研究对象，用仿真分析是循环论证。
+- 实机快速迭代只能给结果，不能给归因；需要测量级 GT 和确定性回放。
+
+**落地**
+
+- 详见 [`analysis_plan.md`](analysis_plan.md)：误差分解表、三路实验、数据采集、判据。
+- `tools/` 增加蒙特卡洛 PnP 协方差脚本、数据回放与指标；台架/标定板采集真值。
+- 最后用真机闭环 A/B（命中率/锁定/抖动）确认。
+
+**验收**
+
+- 能定量分解误差来源（几何/像素/时延/模型）；三路在同一份数据上对比；给出估计器选择依据。
+- 结论能解释“为什么换紧耦合”，而不只是“换了以后感觉好了”。
+
+**回退**：若紧耦合不占优，保留 PnP + 协方差（更简单）；若数据不足，先补采集；不因“已经上了紧耦合”而拒绝回退。
+
+---
+
 ## 待定项(Open)
 
 | # | 待定 | 影响 |
@@ -225,6 +410,8 @@ while running:
 | O1 | 目标帧率与分辨率预算(渲染帧率 vs 物理频率的比值 N) | 决定同步、带宽、算力 |
 | O2 | 弹丸初速/是否受重力(按真机规格) | 弹道常数 |
 | O3 | 机器人 URDF 的来源与网格格式(OBJ/STL/DAE → MuJoCo 只吃 OBJ/STL) | URDF 流水线 |
-| O4 | 是否要"下位机在环"(虚拟串口/CAN 回环) | `rm_sim` 的遗留需求 |
+| O4 | 是否要"下位机在环"(虚拟串口/CAN 回环) | 已决：见 D11（`sil/`，Renode + CAN hook） |
 | O5 | 多机器人命名空间与场景描述格式 | 阶段 7 |
 | O6 | 资产许可(RM 场地/机器人模型的版权) | 发布合规 |
+| O7 | Godot 版本与安装方式（4.6/4.7；编辑器 / headless） | M0 启动 |
+| O8 | docs 单一事实源与 `godot-sil` worktree 的同步方式 | 文档一致性（见 `wip_godot_env.md`） |

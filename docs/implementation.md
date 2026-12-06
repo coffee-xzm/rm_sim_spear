@@ -45,6 +45,15 @@ UE companion plugin 已用 UE 5.8 Linux `SpearSimEditor` 目标编译通过；
 `bridge/idl/sim_msgs` 已在 ROS2 Humble 下用 `colcon` 生成并安装，适配器
 用系统 Python 3.10 加载生成消息完成 smoke test。
 
+## 遥控层
+
+`rm_sim_spear/control/` 把操作手输入、控制解算和执行后端分开：`RawInput` →
+`ControlOutput` → `ControlBackend`。当前后端是理想的直接控制（轮速 + 运动学云台，
+`tools/run_teleop.py`），Renode 后端是预留接缝。操作映射、坐标约定、云台为什么用
+运动学放置、麦轮在物理里的实测偏差都在 [`teleop.md`](teleop.md)。
+
+---
+
 ## 当前边界
 
 - `MemoryRenderer` 是延迟回读测试替身；`SpearRenderPort` 已封装 SPEAR 的暂停、事务和单/双/三缓冲顺序，默认使用 `SingleBuffered` 作为正确性基线。双/三缓冲由 `Coordinator.reset()` 自动预热（直接使用 `SpearRenderPort` 时需显式调用 `prime()`）。单缓冲业务提交必须注入 `bind_frame_metadata(snapshot)`；双/三缓冲业务提交必须注入 `metadata_enqueue_copy(snapshot)`，在 `read_pixels`/`enqueue_copy` 链路关联 `run_id`、`commit_id` 和真实 `ue_frame_id`；`readback_metadata` 返回这三个字段。适配器按 `run_id + commit_id` 配对，不按回读顺序猜测来源。旧的无参数 `enqueue_copy()` 只允许用于预热帧。

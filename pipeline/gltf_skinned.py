@@ -423,6 +423,9 @@ def build_skinned_gltf(
         # collapses to the identity in the bind pose only if the vertices are
         # already expressed in the skeleton root's space.
         matrix = globals_[index]
+        # Same winding fix as the rigid exporter: the UE Y mirror reverses
+        # handedness, so the cross-product normals below would point inward.
+        triangles = triangles[:, [0, 2, 1]]
         baked = triangles @ matrix[:3, :3].T + matrix[:3, 3]
         positions, indices, normals = weld_triangles(baked)
         count = positions.shape[0]

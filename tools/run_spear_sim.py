@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import argparse
 import csv
+from dataclasses import dataclass
 from itertools import count
 import json
 import os
 from pathlib import Path
+import statistics
 import sys
+import time
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -35,6 +38,8 @@ from rm_sim_spear.mujoco_driver import (  # noqa: E402
 from rm_sim_spear.render import SpearRenderPort
 from rm_sim_spear.spear_metadata import SpearMetadataCallbacks
 from rm_sim_spear.vram import low_vram_ini_args
+from rm_sim_spear.image_writer import AsyncImageWriter
+from rm_sim_spear.pose_sync import pose_due
 from rm_sim_spear.spear_scene_binding import (
     apply_scene_binding_plan,
     load_plan,
@@ -179,13 +184,34 @@ def _get_game_world(instance, config):
     )
 
 
+#: SPEAR's own names for the three readback pipelines.  ``run_physics_sim.py``
+#: carries the same table; it is duplicated rather than imported because the
+#: tools are separate entry points and neither imports the other.
+_BUFFERING_MODE_NAMES = {
+    "single": "SingleBuffered",
+    # SPEAR allocates the scene view extension that drives user scene textures
+    # and the buffered staging copies for DoubleBuffered and TripleBuffered only.
+    "double": "DoubleBuffered",
+    "triple": "TripleBuffered",
+}
+
+
 def _write_capture(
     directory: Path | None,
     capture,
     width: int,
     height: int,
+    writer: AsyncImageWriter | None = None,
 ) -> dict[str, object]:
-    """Persist the raw readback and a previewable PNG when its shape is known."""
+    """Persist the raw readback and a previewable PNG when its shape is known.
+
+    ``writer`` hands the PNG encode to a background thread.  The encode is
+    ~22-39 ms of libpng deflate (``docs/render_budget.md`` 13.2), which is longer
+    than a whole frame at this resolution, so on an ``--save-images async`` run
+    the loop must not do it.  The ``.bin`` still goes out inline: it is a plain
+    write of bytes we already own, and queuing it would only reorder two things
+    that belong together.
+    """
     if directory is None:
         return {"saved": False}
     directory.mkdir(parents=True, exist_ok=True)
@@ -212,11 +238,91 @@ def _write_capture(
     channels = len(capture.image) // expected_pixels
     image = np.frombuffer(capture.image, dtype=np.uint8).reshape(height, width, channels)
     png_path = stem.with_suffix(".png")
+    if writer is not None:
+        result["png_path"] = str(png_path)
+        result["png_async"] = True
+        result["writer_wait_ms"] = round(1000.0 * writer.submit(png_path, image), 3)
+        return result
     if not cv2.imwrite(str(png_path), image):
         result["png_error"] = f"cv2.imwrite failed for {png_path}"
         return result
     result["png_path"] = str(png_path)
     return result
+
+
+def pose_columns(physics: MujocoDriver) -> dict[str, object]:
+    """The physical-evidence columns both frame loops put in a trace row.
+
+    "The robot advances under physics" has to be checkable from numbers and not
+    only from pixels, so every row carries the base pose, one wheel angle and the
+    largest joint speed.  It is read straight out of ``mj_data``: both loops are
+    single-threaded, and the value is taken *after* the last step of the frame, so
+    it belongs to the commit the frame publishes.
+    """
+    base = physics.read_poses().get("base_link")
+    wheel_joint = physics.model.joint("link_1_joint")
+    return {
+        "base_link_x": round(base.position_m[0], 6) if base else None,
+        "base_link_y": round(base.position_m[1], 6) if base else None,
+        "base_link_z": round(base.position_m[2], 6) if base else None,
+        "base_link_qw": round(base.quaternion_wxyz[0], 6) if base else None,
+        "base_link_qx": round(base.quaternion_wxyz[1], 6) if base else None,
+        "base_link_qy": round(base.quaternion_wxyz[2], 6) if base else None,
+        "base_link_qz": round(base.quaternion_wxyz[3], 6) if base else None,
+        "wheel_1_angle": round(float(physics.data.qpos[physics.model.jnt_qposadr[
+            wheel_joint.id]]), 6)
+            if physics.model.njnt and wheel_joint is not None and wheel_joint.id >= 0 else None,
+        "max_body_speed": round(float(max(abs(physics.data.qvel))), 6)
+            if physics.data.qvel.size else 0.0,
+    }
+
+
+def log_captures(
+    observations,
+    *,
+    save_dir: Path | None,
+    width: int,
+    height: int,
+    writer: AsyncImageWriter | None = None,
+    extra: dict[str, object] | None = None,
+) -> None:
+    """Save and announce every readback this frame produced.
+
+    ``extra`` is merged into the JSON line, which is how the real-time loop
+    attaches the *physics* timestamp of the commit the image belongs to instead
+    of the wall clock at which it happened to be written.
+    """
+    for observation in observations:
+        capture = observation.capture
+        saved = _write_capture(save_dir, capture, width, height, writer=writer)
+        print(json.dumps({
+            "commit_id": capture.commit_id,
+            "ue_frame_id": capture.ue_frame_id,
+            "sensor_id": capture.sensor_id,
+            "modality": capture.modality,
+            "image_bytes": len(capture.image),
+            "image_readback": True,
+            **(extra or {}),
+            **saved,
+        }, ensure_ascii=False))
+
+
+def require_drive_wheels_for_arena(arena_scene, drive_wheels) -> None:
+    """Refuse ``--arena-scene`` without ``--drive-wheels``.
+
+    ``PhysicsOptions`` -- and with it the arena, the drop list and the spawn --
+    is only built under ``--drive-wheels``.  Without it the URDF stays welded to
+    the world, so the arena would be discarded *after* being validated: the run
+    looks correctly configured, starts, and shows a bare plane.  Measured on the
+    interactive entry point; ``tools/run_physics_sim.py`` defaults the flag to
+    6.0 and so cannot hit this.
+    """
+    if arena_scene is not None and drive_wheels is None:
+        raise SystemExit(
+            "--arena-scene needs --drive-wheels: the arena is only attached when "
+            "MuJoCo drives the robot (free base + simplified collision).  Without "
+            "it the URDF stays welded to the world and the arena is ignored.  "
+            "Pass --drive-wheels 0 to stand still on the field")
 
 
 def _viewer_display_reason() -> str | None:
@@ -270,6 +376,68 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sensor-id", default="front_camera")
     parser.add_argument("--modality", default="rgb")
     parser.add_argument("--save-dir", type=Path)
+    parser.add_argument(
+        "--buffering", choices=("single", "double", "triple"), default="single",
+        help="readback pipeline.  single flushes and waits inside end_frame every "
+             "frame (SPEAR's default and this tool's historical behaviour); "
+             "double enqueues then reads the same frame without a flush; triple "
+             "is fully pipelined, so no iteration waits on the GPU.  Measured on "
+             "the sibling tool: at 1440x1080 single 108.5 ms -> triple 51.2 ms; "
+             "at 512x384 the engine frame period (~19 ms) dominates and the gap "
+             "is smaller.  triple/double need the priming that "
+             "Coordinator.reset() performs, which this tool now calls",
+    )
+    parser.add_argument(
+        "--save-images", choices=("none", "sync", "async"), default=None,
+        help="async encodes PNGs on a writer thread (the loop only pays the "
+             "queue hand-off), sync writes them inline, none skips saving. "
+             "Default: none without --save-dir, else sync (this tool's "
+             "historical behaviour).  PNG encode is ~22-39 ms/frame, which is "
+             "why async exists",
+    )
+    parser.add_argument(
+        "--no-readback", action="store_true",
+        help="measurement flag: keep the capture transaction but skip the "
+             "GPU-to-CPU copy (SPEAR's bReadPixelData), so frame_ms is "
+             "render-only.  Saved images become meaningless",
+    )
+    parser.add_argument(
+        "--no-capture", action="store_true",
+        help="measurement flag: run the pose and camera transactions with no "
+             "capture request and no readback at all, so the engine's own "
+             "per-frame cost is separable from the scene capture",
+    )
+    parser.add_argument(
+        "--pose-every", type=int, default=1, metavar="N",
+        help="apply the link poses on iterations 1, N+1, 2N+1, ... (default 1 = "
+             "every frame).  Writing an actor transform per frame costs the "
+             "engine frame ~+10.6 ms whatever the calling convention, so N=2 is "
+             "the throughput lever when the camera is not what is being tested",
+    )
+    parser.add_argument(
+        "--sync-pose", action="store_true",
+        help="apply poses with direct (blocking) calls instead of send_async. "
+             "Measured to be the same speed either way; it is a semantics "
+             "switch, not a performance one",
+    )
+    parser.add_argument(
+        "--print-engine-frame-time", action="store_true",
+        help="ask the capture component to log its own average frame interval "
+             "every 100 frames: the engine frame rate without the Python loop",
+    )
+    parser.add_argument(
+        "--console-command", action="append", default=[], dest="console_commands",
+        metavar="CMD",
+        help="execute this UE console command on iteration --console-command-at "
+             "(repeatable).  This is how the engine's own frame breakdown is "
+             "pulled into the log, e.g. "
+             "--console-command 'stat dumpframe -ms=0.2 -depth=8'",
+    )
+    parser.add_argument(
+        "--console-command-at", type=int, default=3, metavar="N",
+        help="iteration that runs --console-command (default 3, i.e. after the "
+             "scene has settled)",
+    )
     parser.add_argument(
         "--standalone", action="store_true",
         help="pass -game to UnrealEditor: no editor viewport and no PIE world",
@@ -365,9 +533,31 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main() -> None:
-    parser = build_parser()
-    args = parser.parse_args()
+@dataclass
+class SimRun:
+    """Everything a frame loop needs, built before either loop starts.
+
+    Splitting this out of ``main()`` is what lets ``tools/run_spear_realtime.py``
+    run a *different* loop over the *same* Unreal bootstrap.  Copying the
+    bootstrap instead would drift: it is ~250 lines of sequencing that only works
+    in one order (see the comments in :func:`prepare`).
+    """
+
+    args: argparse.Namespace
+    game: object
+    physics: MujocoDriver
+    renderer: SpearRenderPort
+    coordinator: Coordinator
+    control: tuple[float, ...]
+
+
+def prepare(args: argparse.Namespace, parser: argparse.ArgumentParser) -> SimRun:
+    """Validate the command line and bring up Unreal + MuJoCo + the render port.
+
+    Returns with the SPEAR instance in its normal idle state, the game world
+    paused, the capture pipeline initialized and primed, and the robot at its
+    initial state.  Nothing here has run a simulation frame yet.
+    """
     if args.frames < 1:
         parser.error("--frames must be positive (or use --forever)")
     if args.forever:
@@ -425,6 +615,18 @@ def main() -> None:
         # Order matters, exactly as upstream documents it: align the projection
         # first so the render target is created at the final resolution, then
         # Initialize(), then let SPEAR discover the functions.
+        #
+        # BufferingMode decides which RHI readbacks Initialize() allocates, so it
+        # has to be set *before* this call and cannot be changed afterwards.  The
+        # two measurement flags go here with it so every path gets one pipeline.
+        capture_component.BufferingMode = _BUFFERING_MODE_NAMES[args.buffering]
+        if args.print_engine_frame_time:
+            capture_component.bPrintFrameTimeEveryFrame = True
+        if args.no_readback:
+            # Developer flag from SPEAR: keeps the returned bundle's shape but
+            # skips the GPU-to-CPU copy, which is how the render cost is
+            # measured alone.
+            capture_component.bReadPixelData = False
         capture_component.Initialize()
         if not getattr(capture_component, "_initialized_sp_funcs", False):
             capture_component.initialize_sp_funcs()
@@ -489,6 +691,7 @@ def main() -> None:
     arena_scene = resolve_arena_scene(args.arena_scene)
     world_offset_cm = resolve_world_offset_cm(args.world_offset_cm, arena_scene)
     if arena_scene is not None:
+        require_drive_wheels_for_arena(arena_scene, args.drive_wheels)
         if args.arena_scene_spawn_m is None:
             raise SystemExit(
                 "--arena-scene is somebody else's export and carries no spawn "
@@ -500,15 +703,54 @@ def main() -> None:
                 "required: without it the pose bridge puts the robot at the "
                 "scene's origin, which is 16.5 m from where Unreal draws the "
                 "level.  Run tools/check_arena_scene.py to get the value")
-        # On the field, standing still.
-        if args.drive_wheels is None:
-            args.drive_wheels = 0.0
         root_pos_m = tuple(float(value) for value in args.arena_scene_spawn_m)
     else:
         root_pos_m = (0.0, 0.0, 0.0)
     pose_sync = make_scene_pose_synchronizer(
-        link_actors, spear.math, world_offset_cm=world_offset_cm,
+        link_actors, spear.math, plan=plan, world_offset_cm=world_offset_cm,
+        use_send_async=not args.sync_pose,
     )
+    # Every pose is applied as an absolute world location, and the imported
+    # anchors are *attached* to their URDF parent, so a child posed before its
+    # parent is dragged by the parent's same-frame move.  The error is one frame
+    # of parent travel: sub-millimetre at the lockstep cadence and centimetres in
+    # a real-time run, where it reads as the armor plates having come loose.  The
+    # order therefore has to come from the plan (make_scene_pose_synchronizer
+    # enforces that); this line is what makes it answerable from a run's own log.
+    _pose_order = list(pose_sync.order or ())
+    _parents = {
+        str(entry.get("name")): entry.get("parent")
+        for entry in plan.get("links", [])
+        if isinstance(entry, dict) and entry.get("name")
+    }
+    _rank = {name: index for index, name in enumerate(_pose_order)}
+    print(json.dumps({
+        "event": "pose_order",
+        "links": len(_pose_order),
+        "order": _pose_order,
+        "posed_after_own_parent": [
+            name for name, parent in _parents.items()
+            if parent in _rank and name in _rank and _rank[parent] > _rank[name]
+        ],
+        "note": "empty posed_after_own_parent means every child was posed after "
+                "its parent, which is what keeps an attached armor plate rigid "
+                "instead of one frame behind the chassis",
+    }, ensure_ascii=False), flush=True)
+    if args.pose_every < 1:
+        raise SystemExit("--pose-every must be at least 1")
+
+    # --pose-every is applied by wrapping the applier rather than by skipping
+    # commits: the transaction still has to run every iteration (it is the frame
+    # the capture belongs to), only the actor writes are skipped.  See
+    # docs/render_budget.md -- writing the transforms is ~+10.6 ms of engine
+    # frame on its own.
+    _pose_frames = count(1)
+    _pose_sync_apply = pose_sync.apply_snapshot
+
+    def apply_snapshot(snapshot) -> None:
+        frame = next(_pose_frames)
+        if pose_due(frame, args.pose_every):
+            _pose_sync_apply(snapshot)
 
     physics_options = None
     if args.drive_wheels is not None:
@@ -543,7 +785,7 @@ def main() -> None:
     renderer = SpearRenderPort(
         instance=instance,
         capture_component=capture_component,
-        apply_snapshot=pose_sync.apply_snapshot,
+        apply_snapshot=apply_snapshot,
         set_game_paused=set_game_paused,
         readback_metadata=metadata.readback_metadata,
         bind_frame_metadata=metadata.bind_frame_metadata,
@@ -552,13 +794,19 @@ def main() -> None:
         on_reset=pose_sync.reset,
         sensor_id=args.sensor_id,
         modality=args.modality,
-        buffering_mode="SingleBuffered",
+        buffering_mode=_BUFFERING_MODE_NAMES[args.buffering],
+        capture_enabled=not args.no_capture,
     )
     coordinator = Coordinator(
         physics,
         renderer,
         capture_streams=((args.sensor_id, args.modality),),
     )
+    # No explicit coordinator.reset() here: Coordinator.__init__ already calls
+    # it, and its reset() ends by priming a buffered renderer.  A second reset
+    # after that raises -- the port refuses to re-reset a primed buffer without a
+    # capture_reset hook, because it cannot flush SPEAR's GPU readback queue
+    # itself.  Measured: the redundant call is what aborted a real run.
 
     control = (0.0,) * physics.model.nu
     if physics_options is not None and args.drive_wheels is not None:
@@ -582,8 +830,39 @@ def main() -> None:
             "nv": physics.model.nv,
             "nu": physics.model.nu,
         }, ensure_ascii=False), flush=True)
+    return SimRun(
+        args=args,
+        game=game,
+        physics=physics,
+        renderer=renderer,
+        coordinator=coordinator,
+        control=control,
+    )
+
+
+def main() -> None:
+    """The lockstep loop: one physics batch, one commit, one render per frame."""
+    parser = build_parser()
+    args = parser.parse_args()
+    run = prepare(args, parser)
+    # Local aliases: the loop below is the historical one and is deliberately
+    # left word-for-word, so the two entry points can be diffed by eye.
+    args = run.args
+    game = run.game
+    physics = run.physics
+    renderer = run.renderer
+    coordinator = run.coordinator
+    control = run.control
     trace_rows = []
+    frame_times: list[float] = []
     completed = 0
+    if args.save_images is None:
+        # Preserve the historical behaviour: saving happened only when a
+        # directory was given, and it happened inline.
+        args.save_images = "sync" if args.save_dir is not None else "none"
+    image_writer = (AsyncImageWriter()
+                    if args.save_images == "async" and args.save_dir is not None
+                    else None)
     frames = count(1) if args.frames is None else range(1, args.frames + 1)
     try:
         for frame_index in frames:
@@ -595,48 +874,54 @@ def main() -> None:
                                   "stopped_at": frame_index - 1},
                                  ensure_ascii=False), flush=True)
                 break
+            if args.console_commands and frame_index == args.console_command_at:
+                for command in args.console_commands:
+                    game.unreal_service.execute_console_command(command=command)
+            frame_start = time.perf_counter()
+            physics_start = time.perf_counter()
             result = coordinator.step(control)
+            physics_ms = 1000.0 * (time.perf_counter() - physics_start)
+            viewer_ms = 0.0
             if args.mujoco_viewer:
                 # Same pattern as SPEAR's examples/mujoco_interop and as
                 # tools/run_physics_sim.py: one sync() per iteration, right
                 # after the physics step.  A body dragged in the window writes
                 # into mj_data, so the next frame's poses already carry it and
                 # UE mirrors it with no extra plumbing.
+                viewer_start = time.perf_counter()
                 physics.sync_viewer()
+                viewer_ms = 1000.0 * (time.perf_counter() - viewer_start)
             # Record what the simulation actually did, so "the robot advances
             # under physics" is checkable from numbers and not only from pixels.
-            poses = physics.read_poses()
-            base = poses.get("base_link")
+            frame_ms = 1000.0 * (time.perf_counter() - frame_start)
+            frame_times.append(frame_ms)
+            timing = renderer.last_timing
             row = {
                 "frame": frame_index + 1,
                 "sim_time_s": round(physics.data.time, 6),
-                "base_link_x": round(base.position_m[0], 6) if base else None,
-                "base_link_y": round(base.position_m[1], 6) if base else None,
-                "base_link_z": round(base.position_m[2], 6) if base else None,
-                "base_link_qw": round(base.quaternion_wxyz[0], 6) if base else None,
-                "base_link_qx": round(base.quaternion_wxyz[1], 6) if base else None,
-                "base_link_qy": round(base.quaternion_wxyz[2], 6) if base else None,
-                "base_link_qz": round(base.quaternion_wxyz[3], 6) if base else None,
-                "wheel_1_angle": round(float(physics.data.qpos[physics.model.jnt_qposadr[
-                    physics.model.joint("link_1_joint").id]]), 6)
-                    if physics.model.njnt and physics.model.joint("link_1_joint").id >= 0 else None,
-                "max_body_speed": round(float(max(abs(physics.data.qvel))), 6)
-                    if physics.data.qvel.size else 0.0,
+                # The breakdown that makes "is this the readback or the engine
+                # frame?" answerable.  physics_ms here is the whole coordinator
+                # step (step + snapshot + the UE transaction); the port's own
+                # numbers split that transaction further.
+                "frame_ms": round(frame_ms, 3),
+                "physics_ms": round(physics_ms, 3),
+                "viewer_ms": round(viewer_ms, 3),
+                "begin_ms": round(timing.get("begin_ms", 0.0), 3),
+                "end_ms": round(timing.get("end_ms", 0.0), 3),
+                "apply_ms": round(timing.get("apply_ms", 0.0), 3),
+                "read_ms": round(timing.get("read_ms", 0.0), 3),
+                "enqueue_ms": round(timing.get("enqueue_ms", 0.0), 3),
+                **pose_columns(physics),
             }
             if args.trace is not None:
                 trace_rows.append(row)
-            for observation in result.observations:
-                capture = observation.capture
-                saved = _write_capture(args.save_dir, capture, args.width, args.height)
-                print(json.dumps({
-                    "commit_id": capture.commit_id,
-                    "ue_frame_id": capture.ue_frame_id,
-                    "sensor_id": capture.sensor_id,
-                    "modality": capture.modality,
-                    "image_bytes": len(capture.image),
-                    "image_readback": True,
-                    **saved,
-                }, ensure_ascii=False))
+            log_captures(
+                result.observations,
+                save_dir=args.save_dir if args.save_images != "none" else None,
+                width=args.width,
+                height=args.height,
+                writer=image_writer,
+            )
             completed = frame_index
     except KeyboardInterrupt:
         pass
@@ -645,6 +930,27 @@ def main() -> None:
         # a window cannot outlive the loop it was mirroring.  instance.close()
         # is deliberately still not called -- the editor is left standing.
         physics.close_viewer()
+        if image_writer is not None:
+            image_writer.close()
+            print(json.dumps({"event": "image_writer", **image_writer.summary()},
+                             ensure_ascii=False), flush=True)
+    if frame_times:
+        # Median, not mean: the first frames carry the shader/pipeline warm-up
+        # and a mean would make every A/B depend on how long the run was.
+        med = statistics.median(frame_times)
+        print(json.dumps({
+            "event": "frame_timing",
+            "frames": len(frame_times),
+            "buffering": args.buffering,
+            "capture": not args.no_capture,
+            "readback": not args.no_readback,
+            "pose_every": args.pose_every,
+            "frame_ms_median": round(med, 3),
+            "frame_ms_max": round(max(frame_times), 3),
+            "fps_median": round(1000.0 / med, 2) if med > 0 else None,
+            "note": "median over all frames including warm-up; compare like with "
+                    "like and use --frames 60 for anything you intend to quote",
+        }, ensure_ascii=False), flush=True)
     print(json.dumps({
         "event": "loop_done",
         "frames": completed,

@@ -7,6 +7,7 @@ tool exposes ``build_parser()`` separately.
 import importlib.util
 import os
 from pathlib import Path
+import sys
 import unittest
 from unittest import mock
 
@@ -18,6 +19,10 @@ def _load_tool():
     spec = importlib.util.spec_from_file_location("rm_sim_run_spear_sim", TOOL_PATH)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
+    # Register before executing: ``SimRun`` is a dataclass and dataclasses
+    # resolves ``cls.__module__`` through sys.modules, so a by-path load without
+    # this fails inside dataclasses.py with a NoneType AttributeError.
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
@@ -80,6 +85,89 @@ class ViewerPreflightTest(unittest.TestCase):
         for name in ("DISPLAY", "WAYLAND_DISPLAY"):
             with mock.patch.dict(os.environ, {name: ":1"}, clear=True):
                 self.assertIsNone(self.tool._viewer_display_reason())
+
+
+class CaptureSavingTest(unittest.TestCase):
+    """``--save-images sync|async|none``, at the file level.
+
+    The async writer is what takes the ~22-39 ms PNG encode off the loop, so it
+    has to produce *the same bytes* as the inline path -- otherwise the fast
+    option quietly changes what a run records.  Both go through
+    ``cv2.imwrite``, one on the caller's thread and one on the worker, and this
+    pins that.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tool = _load_tool()
+
+    def _capture(self, width: int, height: int):
+        class _Capture:
+            commit_id = 7
+            # A gradient, so a channel swap or a row flip would show up.
+            image = bytes(
+                value
+                for y in range(height)
+                for x in range(width)
+                for value in (x * 255 // max(width - 1, 1),
+                              y * 255 // max(height - 1, 1),
+                              (x + y) * 255 // max(width + height - 2, 1)))
+        return _Capture()
+
+    def test_async_writes_the_same_png_as_sync(self) -> None:
+        import tempfile
+
+        from rm_sim_spear.image_writer import AsyncImageWriter
+
+        width = height = 8
+        capture = self._capture(width, height)
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            sync_dir, async_dir = root / "sync", root / "async"
+            self.tool._write_capture(sync_dir, capture, width, height)
+
+            writer = AsyncImageWriter()
+            self.tool._write_capture(async_dir, capture, width, height,
+                                     writer=writer)
+            writer.close()
+
+            sync_png = sync_dir / "commit_00000007.png"
+            async_png = async_dir / "commit_00000007.png"
+            self.assertTrue(sync_png.is_file())
+            self.assertTrue(async_png.is_file())
+            self.assertEqual(sync_png.read_bytes(), async_png.read_bytes())
+
+    def test_no_directory_saves_nothing(self) -> None:
+        self.assertEqual(
+            self.tool._write_capture(None, self._capture(4, 4), 4, 4),
+            {"saved": False})
+
+
+class ArenaNeedsPhysicsTest(unittest.TestCase):
+    """``--arena-scene`` must not be silently discardable.
+
+    ``PhysicsOptions`` is only built under ``--drive-wheels``, so without it the
+    arena is dropped *after* being validated: the command line looks right, the
+    run starts, and the viewer shows a bare plane.  That is how it was missed --
+    the flag was accepted, the spawn and offset were even enforced, and then the
+    whole thing was thrown away.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tool = _load_tool()
+
+    def test_arena_without_drive_wheels_is_refused(self) -> None:
+        with self.assertRaises(SystemExit) as raised:
+            self.tool.require_drive_wheels_for_arena(Path("scene.xml"), None)
+        self.assertIn("--drive-wheels", str(raised.exception))
+
+    def test_arena_with_drive_wheels_is_allowed(self) -> None:
+        self.tool.require_drive_wheels_for_arena(Path("scene.xml"), 0.0)
+        self.tool.require_drive_wheels_for_arena(Path("scene.xml"), 6.0)
+
+    def test_no_arena_is_allowed_without_drive_wheels(self) -> None:
+        self.tool.require_drive_wheels_for_arena(None, None)
 
 
 if __name__ == "__main__":
@@ -158,3 +246,54 @@ class ArenaSceneOptionsTest(unittest.TestCase):
     def test_scene_is_opt_in(self) -> None:
         args = self.parser.parse_args(["--user-config", "x.yaml"])
         self.assertIsNone(args.arena_scene)
+
+
+class PerformanceFlagsTest(unittest.TestCase):
+    """The tuning levers, ported from ``tools/run_physics_sim.py``.
+
+    ``run_spear_sim.py`` had none of these: it hard-coded ``SingleBuffered``
+    readback and printed no per-frame timing at all, so the performance work
+    that was done on the sibling tool (``docs/render_budget.md`` section 13)
+    never applied here and could not even be measured here.  These tests pin
+    that the levers exist and that their defaults are the *old* behaviour, so
+    porting them cannot have changed what an existing command line does.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.parser = _load_tool().build_parser()
+
+    def test_buffering_defaults_single_and_accepts_all_three(self) -> None:
+        self.assertEqual(
+            self.parser.parse_args(["--user-config", "x.yaml"]).buffering, "single")
+        for mode in ("single", "double", "triple"):
+            args = self.parser.parse_args(
+                ["--user-config", "x.yaml", "--buffering", mode])
+            self.assertEqual(args.buffering, mode)
+
+    def test_save_images_default_is_decided_at_the_call_site(self) -> None:
+        # None means "none without --save-dir, else sync", which is exactly what
+        # the tool did before the flag existed.
+        self.assertIsNone(
+            self.parser.parse_args(["--user-config", "x.yaml"]).save_images)
+        args = self.parser.parse_args(
+            ["--user-config", "x.yaml", "--save-images", "async"])
+        self.assertEqual(args.save_images, "async")
+
+    def test_the_measurement_and_throttle_switches_default_off(self) -> None:
+        args = self.parser.parse_args(["--user-config", "x.yaml"])
+        self.assertFalse(args.no_capture)
+        self.assertFalse(args.no_readback)
+        self.assertFalse(args.sync_pose)
+        self.assertFalse(args.print_engine_frame_time)
+        self.assertEqual(args.pose_every, 1)
+
+    def test_console_commands_are_repeatable_and_scheduled(self) -> None:
+        args = self.parser.parse_args(["--user-config", "x.yaml"])
+        self.assertEqual(args.console_commands, [])
+        self.assertEqual(args.console_command_at, 3)
+        args = self.parser.parse_args(
+            ["--user-config", "x.yaml", "--console-command", "stat unit",
+             "--console-command", "stat fps", "--console-command-at", "7"])
+        self.assertEqual(args.console_commands, ["stat unit", "stat fps"])
+        self.assertEqual(args.console_command_at, 7)
